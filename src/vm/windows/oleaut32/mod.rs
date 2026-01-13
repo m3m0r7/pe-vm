@@ -27,7 +27,7 @@ use property::{ole_create_font_indirect, ole_create_property_frame};
 use safearray::{safe_array_access_data, safe_array_create, safe_array_unaccess_data};
 use time::{system_time_to_variant_time, variant_time_to_system_time};
 use typelib_api::{load_reg_type_lib, load_type_lib, register_type_lib, unregister_type_lib};
-use variant::{variant_change_type, variant_clear, variant_init};
+use variant::{variant_change_type, variant_clear, variant_copy, variant_init};
 
 pub(crate) use bstr::{alloc_bstr, read_bstr};
 
@@ -37,6 +37,8 @@ pub fn register(vm: &mut Vm) {
     vm.register_import_ordinal_stdcall(DLL_NAME, 4, 8, sys_alloc_string_len);
     vm.register_import_ordinal_stdcall(DLL_NAME, 6, 4, sys_free_string);
     vm.register_import_ordinal_stdcall(DLL_NAME, 7, 4, sys_string_len);
+    vm.register_import_ordinal_stdcall(DLL_NAME, 10, 8, variant_copy);
+    vm.register_import_ordinal_stdcall(DLL_NAME, 11, 8, variant_copy);
     vm.register_import_ordinal_stdcall(DLL_NAME, 149, 4, sys_string_byte_len);
     vm.register_import_ordinal_stdcall(DLL_NAME, 150, 8, sys_alloc_string_byte_len);
 
@@ -75,6 +77,12 @@ pub fn register(vm: &mut Vm) {
         "SysAllocStringByteLen",
         crate::vm::stdcall_args(2),
         sys_alloc_string_byte_len,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "VariantCopy",
+        crate::vm::stdcall_args(2),
+        variant_copy,
     );
 
     // VARIANT helpers.

@@ -7,6 +7,7 @@ pub enum ComArg {
     U32(u32),
     BStr(String),
     Ansi(String),
+    Bool(bool),
 }
 
 impl ComArg {
@@ -20,6 +21,13 @@ impl ComArg {
     pub fn as_u32(&self) -> Option<u32> {
         match self {
             ComArg::U32(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            ComArg::Bool(value) => Some(*value),
             _ => None,
         }
     }
@@ -73,6 +81,16 @@ mod tests {
         assert_eq!(arg.as_bstr(), Some("hello"));
         assert_eq!(arg.as_i4(), None);
         assert_eq!(arg.as_u32(), None);
+        assert_eq!(arg.as_bool(), None);
+    }
+
+    #[test]
+    fn test_com_arg_as_bool() {
+        let arg = ComArg::Bool(true);
+        assert_eq!(arg.as_bool(), Some(true));
+        assert_eq!(arg.as_i4(), None);
+        assert_eq!(arg.as_u32(), None);
+        assert_eq!(arg.as_bstr(), None);
     }
 
     #[test]

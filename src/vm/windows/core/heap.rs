@@ -22,6 +22,18 @@ impl Vm {
             bytes.len(),
             Some(bytes),
         );
+        if std::env::var("PE_VM_TRACE_HEAP").is_ok() && bytes.len() <= 64 {
+            let preview = bytes
+                .iter()
+                .map(|byte| format!("{byte:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            eprintln!(
+                "[pe_vm] alloc_bytes addr=0x{:08X} len={} data={preview}",
+                self.base + offset as u32,
+                bytes.len()
+            );
+        }
         self.memory[offset..end].copy_from_slice(bytes);
         self.heap_cursor = end;
         Ok(self.base + offset as u32)

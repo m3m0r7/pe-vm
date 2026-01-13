@@ -193,7 +193,8 @@ fn parse_funcs(
         let invkind = ((fkccic >> 3) & 0xF) as u16;
         let callconv = ((fkccic >> 8) & 0xF) as u16;
         let ret_vt = resolve_vartype(data_type, type_descs, aliases)?;
-        if std::env::var("PE_VM_TRACE_COM").is_ok() && matches!(memid, 0x3 | 0x4 | 0x7 | 0xD) {
+        if std::env::var("PE_VM_TRACE_COM").is_ok() && matches!(memid, 0x3 | 0x4 | 0x7 | 0xD | 0x16)
+        {
             eprintln!(
                 "[pe_vm] typelib raw func memid=0x{memid:08X} ret_type=0x{data_type:08X} invkind=0x{invkind:X}"
             );
@@ -210,7 +211,7 @@ fn parse_funcs(
             let _name = reader.read_i32(base + 4)?;
             let flags = reader.read_u32(base + 8)?;
             if std::env::var("PE_VM_TRACE_COM").is_ok()
-                && matches!(memid, 0x3 | 0x4 | 0x7 | 0xD | 0xE)
+                && matches!(memid, 0x3 | 0x4 | 0x7 | 0xD | 0xE | 0x16)
             {
                 eprintln!(
                     "[pe_vm] typelib raw param memid=0x{memid:08X} index={index} type=0x{param_type:08X} flags=0x{flags:08X}"
@@ -231,7 +232,9 @@ fn parse_funcs(
             if (flags & (PARAMFLAG_FOUT | PARAMFLAG_FRETVAL)) != 0 && (vt & VT_BYREF) == 0 {
                 vt |= VT_BYREF;
             }
-            if std::env::var("PE_VM_TRACE_COM").is_ok() && matches!(memid, 0x3 | 0x4 | 0x7 | 0xD) {
+            if std::env::var("PE_VM_TRACE_COM").is_ok()
+                && matches!(memid, 0x3 | 0x4 | 0x7 | 0xD | 0x16)
+            {
                 eprintln!(
                     "[pe_vm] typelib resolved param memid=0x{memid:08X} index={index} vt=0x{vt:04X}"
                 );

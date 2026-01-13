@@ -1,6 +1,7 @@
 //! WinHTTP API entry points.
 
 use crate::vm::windows::wininet::send_http_request;
+use crate::vm::windows::wininet::trace::trace_net;
 use crate::vm::Vm;
 use crate::vm_args;
 
@@ -86,8 +87,7 @@ pub(super) fn winhttp_open_request(vm: &mut Vm, stack_ptr: u32) -> u32 {
 }
 
 pub(super) fn winhttp_add_request_headers(vm: &mut Vm, stack_ptr: u32) -> u32 {
-    let (request_handle, headers_ptr, headers_len, _) =
-        vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    let (request_handle, headers_ptr, headers_len, _) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
     let headers = read_optional_wide_string(vm, headers_ptr, headers_len);
     if headers.is_empty() {
         return 1;
@@ -111,6 +111,11 @@ pub(super) fn winhttp_send_request(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (request_handle, headers_ptr, headers_len, optional_ptr, optional_len, _, _) =
         vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32, u32, u32);
     let additional_headers = read_optional_wide_string(vm, headers_ptr, headers_len);
+    if std::env::var("PE_VM_TRACE").is_ok() || std::env::var("PE_VM_TRACE_NET").is_ok() {
+        trace_net(&format!(
+            "WinHttpSendRequest optional_ptr=0x{optional_ptr:08X} optional_len={optional_len}"
+        ));
+    }
     let body = read_optional_bytes(vm, optional_ptr, optional_len as usize);
 
     let (method, path, host, port, user_agent, secure, headers) = {
@@ -118,8 +123,7 @@ pub(super) fn winhttp_send_request(vm: &mut Vm, stack_ptr: u32) -> u32 {
         let Some(WinHttpHandle::Request(request)) = guard.handles.get(&request_handle) else {
             return 0;
         };
-        let Some(WinHttpHandle::Connection(connection)) =
-            guard.handles.get(&request.connection)
+        let Some(WinHttpHandle::Connection(connection)) = guard.handles.get(&request.connection)
         else {
             return 0;
         };
@@ -142,6 +146,17 @@ pub(super) fn winhttp_send_request(vm: &mut Vm, stack_ptr: u32) -> u32 {
         )
     };
 
+    if std::env::var("PE_VM_TRACE_NET").is_ok() {
+        let preview = match std::str::from_utf8(&body) {
+            Ok(text) if text.is_ascii() => text.to_string(),
+            _ => format!("{} bytes (non-ascii)", body.len()),
+        };
+        trace_net(&format!(
+            "WinHttpSendRequest host={host} port={port} method={method} path={path} body_len={} body={preview}",
+            body.len()
+        ));
+    }
+
     if host.is_empty() {
         vm.set_last_error(ERROR_WINHTTP_NAME_NOT_RESOLVED);
         return 0;
@@ -151,7 +166,8 @@ pub(super) fn winhttp_send_request(vm: &mut Vm, stack_ptr: u32) -> u32 {
         return 0;
     }
 
-    let headers = ensure_host_header(&headers, &host);
+    let host_header = host_header_value(&host, port, secure);
+    let headers = ensure_host_header(&headers, &host_header);
     let response = match send_http_request(
         &host,
         port,
@@ -252,9 +268,7 @@ fn read_optional_wide_string(vm: &Vm, ptr: u32, len: u32) -> String {
     }
     let mut units = Vec::with_capacity(len as usize);
     for i in 0..len {
-        let unit = vm
-            .read_u16(ptr.wrapping_add((i as u32) * 2))
-            .unwrap_or(0);
+        let unit = vm.read_u16(ptr.wrapping_add((i as u32) * 2)).unwrap_or(0);
         if unit == 0 {
             break;
         }
@@ -340,4 +354,14 @@ fn ensure_host_header(headers: &str, host: &str) -> String {
         joined.push_str("\r\n");
     }
     joined
+}
+
+fn host_header_value(host: &str, port: u16, secure: bool) -> String {
+    // Include port only when non-default for the chosen scheme.
+    let is_default = (secure && port == 443) || (!secure && port == 80);
+    if is_default || port == 0 {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    }
 }

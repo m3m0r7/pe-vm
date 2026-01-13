@@ -50,9 +50,7 @@ fn multi_byte_to_wide_char(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let required = utf16.len();
     if std::env::var("PE_VM_TRACE_CONVERT").is_ok() {
         let preview = preview_utf16(&utf16);
-        eprintln!(
-            "[pe_vm] MultiByteToWideChar required={required} utf16={preview:?}"
-        );
+        eprintln!("[pe_vm] MultiByteToWideChar required={required} utf16={preview:?}");
     }
     if dst_ptr == 0 || dst_len == 0 {
         return required as u32;

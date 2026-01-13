@@ -82,7 +82,11 @@ fn get_temp_file_name_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     } else {
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed).max(1)
     };
-    let sep = if path.ends_with(['\\', '/']) { "" } else { "\\" };
+    let sep = if path.ends_with(['\\', '/']) {
+        ""
+    } else {
+        "\\"
+    };
     let filename = format!("{path}{sep}{prefix}{:04X}.tmp", unique_val & 0xFFFF);
     if std::env::var("PE_VM_TRACE").is_ok() {
         eprintln!("[pe_vm] GetTempFileNameA: {filename}");

@@ -6,32 +6,32 @@ const WINDOWS_TICK: u64 = 10_000_000;
 const SEC_TO_UNIX_EPOCH: u64 = 11_644_473_600;
 
 #[derive(Clone, Copy)]
-pub(super) struct SystemTimeParts {
-    pub(super) year: i32,
-    pub(super) month: u32,
-    pub(super) day: u32,
-    pub(super) hour: u32,
-    pub(super) minute: u32,
-    pub(super) second: u32,
-    pub(super) millis: u32,
-    pub(super) weekday: u32,
+pub(crate) struct SystemTimeParts {
+    pub(crate) year: i32,
+    pub(crate) month: u32,
+    pub(crate) day: u32,
+    pub(crate) hour: u32,
+    pub(crate) minute: u32,
+    pub(crate) second: u32,
+    pub(crate) millis: u32,
+    pub(crate) weekday: u32,
 }
 
-pub(super) fn filetime_now() -> u64 {
+pub(crate) fn filetime_now() -> u64 {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     (duration.as_secs() + SEC_TO_UNIX_EPOCH) * WINDOWS_TICK + (duration.subsec_nanos() as u64 / 100)
 }
 
-pub(super) fn now_parts() -> SystemTimeParts {
+pub(crate) fn now_parts() -> SystemTimeParts {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     parts_from_unix_seconds(duration.as_secs() as i64, duration.subsec_millis())
 }
 
-pub(super) fn filetime_from_parts(parts: &SystemTimeParts) -> u64 {
+pub(crate) fn filetime_from_parts(parts: &SystemTimeParts) -> u64 {
     let unix_seconds = unix_seconds_from_parts(parts);
     let total_seconds = unix_seconds + SEC_TO_UNIX_EPOCH as i64;
     if total_seconds <= 0 {
@@ -40,27 +40,27 @@ pub(super) fn filetime_from_parts(parts: &SystemTimeParts) -> u64 {
     (total_seconds as u64) * WINDOWS_TICK + (parts.millis as u64) * 10_000
 }
 
-pub(super) fn parts_from_filetime(ticks: u64) -> SystemTimeParts {
+pub(crate) fn parts_from_filetime(ticks: u64) -> SystemTimeParts {
     let total_seconds = (ticks / WINDOWS_TICK) as i64;
     let unix_seconds = total_seconds - SEC_TO_UNIX_EPOCH as i64;
     let millis = ((ticks % WINDOWS_TICK) / 10_000) as u32;
     parts_from_unix_seconds(unix_seconds, millis)
 }
 
-pub(super) fn write_filetime(vm: &mut Vm, ptr: u32, ticks: u64) {
+pub(crate) fn write_filetime(vm: &mut Vm, ptr: u32, ticks: u64) {
     let low = ticks as u32;
     let high = (ticks >> 32) as u32;
     let _ = vm.write_u32(ptr, low);
     let _ = vm.write_u32(ptr.wrapping_add(4), high);
 }
 
-pub(super) fn read_filetime(vm: &Vm, ptr: u32) -> u64 {
+pub(crate) fn read_filetime(vm: &Vm, ptr: u32) -> u64 {
     let low = vm.read_u32(ptr).unwrap_or(0) as u64;
     let high = vm.read_u32(ptr.wrapping_add(4)).unwrap_or(0) as u64;
     (high << 32) | low
 }
 
-pub(super) fn write_system_time(vm: &mut Vm, ptr: u32, parts: &SystemTimeParts) {
+pub(crate) fn write_system_time(vm: &mut Vm, ptr: u32, parts: &SystemTimeParts) {
     let _ = vm.write_u16(ptr, parts.year as u16);
     let _ = vm.write_u16(ptr.wrapping_add(2), parts.month as u16);
     let _ = vm.write_u16(ptr.wrapping_add(4), parts.weekday as u16);
@@ -71,7 +71,7 @@ pub(super) fn write_system_time(vm: &mut Vm, ptr: u32, parts: &SystemTimeParts) 
     let _ = vm.write_u16(ptr.wrapping_add(14), parts.millis as u16);
 }
 
-pub(super) fn read_system_time(vm: &Vm, ptr: u32) -> SystemTimeParts {
+pub(crate) fn read_system_time(vm: &Vm, ptr: u32) -> SystemTimeParts {
     let year = vm.read_u16(ptr).unwrap_or(1970) as i32;
     let month = vm.read_u16(ptr.wrapping_add(2)).unwrap_or(1) as u32;
     let day = vm.read_u16(ptr.wrapping_add(6)).unwrap_or(1) as u32;
@@ -93,7 +93,7 @@ pub(super) fn read_system_time(vm: &Vm, ptr: u32) -> SystemTimeParts {
     }
 }
 
-pub(super) fn write_utf16(vm: &mut Vm, ptr: u32, len: usize, text: &str) -> u32 {
+pub(crate) fn write_utf16(vm: &mut Vm, ptr: u32, len: usize, text: &str) -> u32 {
     let utf16: Vec<u16> = text.encode_utf16().collect();
     let needed = utf16.len() + 1;
     if ptr == 0 || len == 0 {
@@ -130,6 +130,11 @@ fn parts_from_unix_seconds(seconds: i64, millis: u32) -> SystemTimeParts {
 fn unix_seconds_from_parts(parts: &SystemTimeParts) -> i64 {
     let days = days_from_civil(parts.year, parts.month, parts.day);
     days * 86_400 + parts.hour as i64 * 3_600 + parts.minute as i64 * 60 + parts.second as i64
+}
+
+pub(crate) fn filetime_from_system_time(time: SystemTime) -> u64 {
+    let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    (duration.as_secs() + SEC_TO_UNIX_EPOCH) * WINDOWS_TICK + (duration.subsec_nanos() as u64 / 100)
 }
 
 fn civil_from_days(days: i64) -> (i32, u32, u32) {

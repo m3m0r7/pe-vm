@@ -4,6 +4,11 @@ use crate::vm::windows::kernel32::DLL_NAME;
 use crate::vm::Vm;
 use crate::{read_wstr_len, vm_args};
 
+const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
+const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
+const ERROR_INVALID_HANDLE: u32 = 6;
+
 pub fn register(vm: &mut Vm) {
     vm.register_import_stdcall(
         DLL_NAME,
@@ -91,31 +96,48 @@ fn read_console_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
 
 fn read_file(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (handle, buffer, count, bytes_read, _) = vm_args!(vm, stack_ptr; u32, u32, usize, u32, u32);
-    if let Some(bytes) = vm.file_read(handle, count) {
-        if std::env::var("PE_VM_TRACE").is_ok() {
-            eprintln!(
-                "[pe_vm] ReadFile: handle=0x{:08X} buffer=0x{:08X} count={} read={}",
-                handle, buffer, count, bytes.len()
-            );
+    let mut status = 0;
+    match handle {
+        STD_INPUT_HANDLE => {
+            if bytes_read != 0 {
+                let _ = vm.write_u32(bytes_read, 0);
+            }
+            status = 1;
         }
-        if buffer != 0 {
-            let _ = vm.write_bytes(buffer, &bytes);
+        STD_OUTPUT_HANDLE | STD_ERROR_HANDLE => {
+            vm.set_last_error(ERROR_INVALID_HANDLE);
+            if bytes_read != 0 {
+                let _ = vm.write_u32(bytes_read, 0);
+            }
         }
-        if bytes_read != 0 {
-            let _ = vm.write_u32(bytes_read, bytes.len() as u32);
+        _ => {
+            if let Some(bytes) = vm.file_read(handle, count) {
+                if buffer != 0 {
+                    let _ = vm.write_bytes(buffer, &bytes);
+                }
+                if bytes_read != 0 {
+                    let _ = vm.write_u32(bytes_read, bytes.len() as u32);
+                }
+                status = 1;
+            } else {
+                vm.set_last_error(ERROR_INVALID_HANDLE);
+                if bytes_read != 0 {
+                    let _ = vm.write_u32(bytes_read, 0);
+                }
+            }
         }
-        return 1;
     }
     if std::env::var("PE_VM_TRACE").is_ok() {
+        let logged = if bytes_read != 0 {
+            vm.read_u32(bytes_read).unwrap_or(0)
+        } else {
+            0
+        };
         eprintln!(
-            "[pe_vm] ReadFile: handle=0x{:08X} FAILED (invalid handle)",
-            handle
+            "[pe_vm] ReadFile: handle=0x{handle:08X} buffer=0x{buffer:08X} count={count} status={status} bytes={logged}"
         );
     }
-    if bytes_read != 0 {
-        let _ = vm.write_u32(bytes_read, 0);
-    }
-    1
+    status
 }
 
 fn write_console_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -132,20 +154,55 @@ fn write_console_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
 
 fn write_file(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (handle, buffer, count, written, _) = vm_args!(vm, stack_ptr; u32, u32, usize, u32, u32);
-    if buffer != 0 && count > 0 {
-        let bytes = read_bytes(vm, buffer, count);
-        if let Some(wrote) = vm.file_write(handle, &bytes) {
-            if written != 0 {
-                let _ = vm.write_u32(written, wrote as u32);
-            }
-            return 1;
-        }
-        vm.write_stdout(&String::from_utf8_lossy(&bytes));
+    if buffer == 0 || count == 0 {
         if written != 0 {
-            let _ = vm.write_u32(written, count as u32);
+            let _ = vm.write_u32(written, 0);
         }
+        return 1;
     }
-    1
+    let bytes = read_bytes(vm, buffer, count);
+    let status = match handle {
+        STD_OUTPUT_HANDLE | STD_ERROR_HANDLE => {
+            vm.write_stdout(&String::from_utf8_lossy(&bytes));
+            if written != 0 {
+                let _ = vm.write_u32(written, count as u32);
+            }
+            1
+        }
+        STD_INPUT_HANDLE => {
+            vm.set_last_error(ERROR_INVALID_HANDLE);
+            if written != 0 {
+                let _ = vm.write_u32(written, 0);
+            }
+            0
+        }
+        _ => match vm.file_write(handle, &bytes) {
+            Some(wrote) => {
+                if written != 0 {
+                    let _ = vm.write_u32(written, wrote as u32);
+                }
+                1
+            }
+            None => {
+                vm.set_last_error(ERROR_INVALID_HANDLE);
+                if written != 0 {
+                    let _ = vm.write_u32(written, 0);
+                }
+                0
+            }
+        },
+    };
+    if std::env::var("PE_VM_TRACE").is_ok() {
+        let logged = if written != 0 {
+            vm.read_u32(written).unwrap_or(0)
+        } else {
+            0
+        };
+        eprintln!(
+            "[pe_vm] WriteFile: handle=0x{handle:08X} buffer=0x{buffer:08X} count={count} status={status} bytes={logged}"
+        );
+    }
+    status
 }
 
 fn read_bytes(vm: &Vm, addr: u32, len: usize) -> Vec<u8> {

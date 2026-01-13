@@ -1,5 +1,5 @@
-use crate::vm::{HostFunction, Vm, VmError};
 use crate::vm::state::AtlStringMgr;
+use crate::vm::{HostFunction, Vm, VmError};
 
 type AtlMethod = (&'static str, u32, fn(&mut Vm, u32) -> u32);
 
@@ -99,8 +99,7 @@ fn build_object(vm: &mut Vm, vtable_ptr: u32) -> Result<u32, VmError> {
 }
 
 fn build_nil_string(vm: &mut Vm, mgr_ptr: u32) -> Result<u32, VmError> {
-    let bytes = build_cstring_bytes(mgr_ptr, 0, 0, 2, -1, &[])
-        .ok_or(VmError::OutOfMemory)?;
+    let bytes = build_cstring_bytes(mgr_ptr, 0, 0, 2, -1, &[]).ok_or(VmError::OutOfMemory)?;
     vm.alloc_bytes(&bytes, 4)
 }
 

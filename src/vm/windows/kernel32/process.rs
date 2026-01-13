@@ -1,10 +1,10 @@
 //! Kernel32 process-related stubs.
 
 use crate::define_stub_fn;
-use crate::{read_str_arg, read_wstr_arg};
 use crate::vm::windows::kernel32::DLL_NAME;
 use crate::vm::Vm;
 use crate::vm_args;
+use crate::{read_str_arg, read_wstr_arg};
 
 define_stub_fn!(DLL_NAME, is_debugger_present, 0);
 define_stub_fn!(DLL_NAME, exit_process, 0);

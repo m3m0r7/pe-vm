@@ -28,6 +28,15 @@ pub(crate) fn update_flags_add32(vm: &mut Vm, a: u32, b: u32, result: u32) {
     vm.set_flags(zf, sf, of, cf);
 }
 
+pub(crate) fn update_flags_inc32(vm: &mut Vm, value: u32, result: u32) {
+    let sign = 0x8000_0000;
+    let zf = result == 0;
+    let sf = (result & sign) != 0;
+    let of = value == 0x7FFF_FFFF;
+    let cf = vm.cf();
+    vm.set_flags(zf, sf, of, cf);
+}
+
 pub(crate) fn update_flags_sub32(vm: &mut Vm, a: u32, b: u32, result: u32) {
     let sign = 0x8000_0000;
     let zf = result == 0;
@@ -42,6 +51,15 @@ pub(crate) fn update_flags_sub32_with_cf(vm: &mut Vm, a: u32, b: u32, result: u3
     let zf = result == 0;
     let sf = (result & sign) != 0;
     let of = ((a ^ b) & (a ^ result) & sign) != 0;
+    vm.set_flags(zf, sf, of, cf);
+}
+
+pub(crate) fn update_flags_dec32(vm: &mut Vm, value: u32, result: u32) {
+    let sign = 0x8000_0000;
+    let zf = result == 0;
+    let sf = (result & sign) != 0;
+    let of = value == 0x8000_0000;
+    let cf = vm.cf();
     vm.set_flags(zf, sf, of, cf);
 }
 
@@ -63,12 +81,30 @@ pub(crate) fn update_flags_add8(vm: &mut Vm, a: u8, b: u8, result: u8) {
     vm.set_flags(zf, sf, of, cf);
 }
 
+pub(crate) fn update_flags_inc8(vm: &mut Vm, value: u8, result: u8) {
+    let sign = 0x80;
+    let zf = result == 0;
+    let sf = (result & sign) != 0;
+    let of = value == 0x7F;
+    let cf = vm.cf();
+    vm.set_flags(zf, sf, of, cf);
+}
+
 pub(crate) fn update_flags_sub8(vm: &mut Vm, a: u8, b: u8, result: u8) {
     let sign = 0x80;
     let zf = result == 0;
     let sf = (result & sign) != 0;
     let of = ((a ^ b) & (a ^ result) & sign) != 0;
     let cf = a < b;
+    vm.set_flags(zf, sf, of, cf);
+}
+
+pub(crate) fn update_flags_dec8(vm: &mut Vm, value: u8, result: u8) {
+    let sign = 0x80;
+    let zf = result == 0;
+    let sf = (result & sign) != 0;
+    let of = value == 0x80;
+    let cf = vm.cf();
     vm.set_flags(zf, sf, of, cf);
 }
 

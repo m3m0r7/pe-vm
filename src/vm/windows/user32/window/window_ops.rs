@@ -27,7 +27,8 @@ fn show_window(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
 /// MoveWindow - Changes position and dimensions of window
 /// Returns: TRUE if succeeded, FALSE if failed
 fn move_window(vm: &mut Vm, stack_ptr: u32) -> u32 {
-    let (hwnd, _x, _y, _width, _height, _repaint) = vm_args!(vm, stack_ptr; u32, i32, i32, i32, i32, u32);
+    let (hwnd, _x, _y, _width, _height, _repaint) =
+        vm_args!(vm, stack_ptr; u32, i32, i32, i32, i32, u32);
     if hwnd != 0 {
         1 // TRUE
     } else {
@@ -38,7 +39,8 @@ fn move_window(vm: &mut Vm, stack_ptr: u32) -> u32 {
 /// SetWindowPos - Changes size, position, and Z order of window
 /// Returns: TRUE if succeeded, FALSE if failed
 fn set_window_pos(vm: &mut Vm, stack_ptr: u32) -> u32 {
-    let (hwnd, _insert_after, _x, _y, _cx, _cy, _flags) = vm_args!(vm, stack_ptr; u32, u32, i32, i32, i32, i32, u32);
+    let (hwnd, _insert_after, _x, _y, _cx, _cy, _flags) =
+        vm_args!(vm, stack_ptr; u32, u32, i32, i32, i32, i32, u32);
     if hwnd != 0 {
         1 // TRUE
     } else {

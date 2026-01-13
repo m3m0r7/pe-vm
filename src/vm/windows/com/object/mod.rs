@@ -22,7 +22,9 @@ const DISPID_PROPERTYPUT: i32 = -3;
 pub(super) const VT_EMPTY: u16 = 0;
 pub(super) const VT_NULL: u16 = 1;
 pub(super) const VT_I4: u16 = 3;
+pub(super) const VT_BOOL: u16 = 11;
 pub(super) const VT_I1: u16 = 16;
+pub(super) const VT_UI1: u16 = 17;
 pub(super) const VT_BSTR: u16 = 8;
 pub(super) const VT_ERROR: u16 = 10;
 pub(super) const VT_UI4: u16 = 19;
@@ -277,7 +279,8 @@ impl InProcObject {
         let invoke_thiscall = detect_thiscall(vm, invoke_ptr);
         if std::env::var("PE_VM_TRACE_COM").is_ok() {
             eprintln!(
-                "[pe_vm] IDispatch::Invoke entry=0x{invoke_ptr:08X} thiscall={invoke_thiscall}"
+                "[pe_vm] IDispatch::Invoke dispid=0x{dispid:08X} args={} entry=0x{invoke_ptr:08X} thiscall={invoke_thiscall}",
+                arg_count
             );
         }
         let prev_dispatch = vm.set_dispatch_instance(Some(self.i_dispatch));
@@ -353,30 +356,37 @@ impl InProcObject {
         }
         let names_ptr = vm.alloc_bytes(&name_bytes, 4)?;
         let dispid_ptr = vm.alloc_bytes(&vec![0u8; names.len() * 4], 4)?;
-        let lcid = 0u32;
         let get_ids_thiscall = detect_thiscall(vm, get_ids_ptr);
-        let hr = if get_ids_thiscall {
-            let values = [
-                Value::U32(riid_ptr),
-                Value::U32(names_ptr),
-                Value::U32(names.len() as u32),
-                Value::U32(lcid),
-                Value::U32(dispid_ptr),
-            ];
-            vm.execute_at_with_stack_with_ecx(get_ids_ptr, self.i_dispatch, &values)?
-        } else {
-            let values = [
-                Value::U32(self.i_dispatch),
-                Value::U32(riid_ptr),
-                Value::U32(names_ptr),
-                Value::U32(names.len() as u32),
-                Value::U32(lcid),
-                Value::U32(dispid_ptr),
-            ];
-            vm.execute_at_with_stack(get_ids_ptr, &values)?
-        };
-        if hr != 0 {
-            return Err(VmError::Com(hr));
+        let mut last_hr = 0u32;
+        for lcid in [0u32, 0x0409, 0x0411] {
+            let hr = if get_ids_thiscall {
+                let values = [
+                    Value::U32(riid_ptr),
+                    Value::U32(names_ptr),
+                    Value::U32(names.len() as u32),
+                    Value::U32(lcid),
+                    Value::U32(dispid_ptr),
+                ];
+                vm.execute_at_with_stack_with_ecx(get_ids_ptr, self.i_dispatch, &values)?
+            } else {
+                let values = [
+                    Value::U32(self.i_dispatch),
+                    Value::U32(riid_ptr),
+                    Value::U32(names_ptr),
+                    Value::U32(names.len() as u32),
+                    Value::U32(lcid),
+                    Value::U32(dispid_ptr),
+                ];
+                vm.execute_at_with_stack(get_ids_ptr, &values)?
+            };
+            if hr == 0 {
+                last_hr = 0;
+                break;
+            }
+            last_hr = hr;
+        }
+        if last_hr != 0 {
+            return Err(VmError::Com(last_hr));
         }
         let mut dispids = Vec::with_capacity(names.len());
         for index in 0..names.len() {

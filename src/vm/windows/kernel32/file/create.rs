@@ -2,8 +2,8 @@ use crate::vm::Vm;
 use crate::vm_args;
 
 use super::constants::{
-    CREATE_ALWAYS, CREATE_NEW, ERROR_FILE_NOT_FOUND, GENERIC_READ, GENERIC_WRITE,
-    INVALID_HANDLE_VALUE, OPEN_ALWAYS, TRUNCATE_EXISTING,
+    CREATE_ALWAYS, CREATE_NEW, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, GENERIC_READ,
+    GENERIC_WRITE, INVALID_HANDLE_VALUE, OPEN_ALWAYS, TRUNCATE_EXISTING,
 };
 use super::helpers::read_w_string;
 
@@ -74,6 +74,10 @@ fn create_file_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
         return INVALID_HANDLE_VALUE;
     }
     let path = read_wide_or_utf16le_str!(vm, path_ptr);
+    if disposition == CREATE_NEW && vm.file_exists(&path) {
+        vm.set_last_error(ERROR_FILE_EXISTS);
+        return INVALID_HANDLE_VALUE;
+    }
     let readable = desired & GENERIC_READ != 0;
     let writable = desired & GENERIC_WRITE != 0;
     let create = matches!(disposition, CREATE_NEW | CREATE_ALWAYS | OPEN_ALWAYS);
@@ -105,6 +109,10 @@ fn create_file_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
         return INVALID_HANDLE_VALUE;
     }
     let path = read_w_string(vm, path_ptr);
+    if disposition == CREATE_NEW && vm.file_exists(&path) {
+        vm.set_last_error(ERROR_FILE_EXISTS);
+        return INVALID_HANDLE_VALUE;
+    }
     let readable = desired & GENERIC_READ != 0;
     let writable = desired & GENERIC_WRITE != 0;
     let create = matches!(disposition, CREATE_NEW | CREATE_ALWAYS | OPEN_ALWAYS);
@@ -115,7 +123,9 @@ fn create_file_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
         );
     }
     match vm.file_open(&path, readable, writable, create, truncate) {
-        Ok(handle) => handle,
+        Ok(handle) => {
+            handle
+        }
         Err(_) => {
             vm.set_last_error(ERROR_FILE_NOT_FOUND);
             INVALID_HANDLE_VALUE

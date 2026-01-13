@@ -8,7 +8,7 @@ use super::store::{alloc_handle, remove_handle, store};
 use super::trace::trace_net;
 use super::types::{Connection, InternetHandle, Request, Session};
 use super::utils::{
-    ensure_host_header, network_fallback_host, parse_host, read_optional_bytes,
+    ensure_host_header, host_header_value, network_fallback_host, parse_host, read_optional_bytes,
     read_optional_string,
 };
 
@@ -163,7 +163,7 @@ pub(super) fn http_send_request_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     // HttpSendRequestA(hRequest, headers, headersLen, optional, optionalLen).
     let (request_handle, headers_ptr, headers_len, optional_ptr, optional_len) =
         vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
-    if std::env::var("PE_VM_TRACE").is_ok() {
+    if std::env::var("PE_VM_TRACE").is_ok() || std::env::var("PE_VM_TRACE_NET").is_ok() {
         trace_net(&format!(
             "HttpSendRequestA optional_ptr=0x{optional_ptr:08X} optional_len={optional_len}"
         ));
@@ -198,7 +198,19 @@ pub(super) fn http_send_request_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
         )
     };
 
-    let headers = ensure_host_header(&headers, &host);
+    if std::env::var("PE_VM_TRACE_NET").is_ok() {
+        let preview = match std::str::from_utf8(&body) {
+            Ok(text) if text.is_ascii() => text.to_string(),
+            _ => format!("{} bytes (non-ascii)", body.len()),
+        };
+        trace_net(&format!(
+            "HttpSendRequestA host={host} port={port} method={method} path={path} body_len={} body={preview}",
+            body.len()
+        ));
+    }
+
+    let host_header = host_header_value(&host, port, secure);
+    let headers = ensure_host_header(&headers, &host_header);
 
     if !vm.network_allowed(&host) {
         vm.set_last_error(ERROR_ACCESS_DENIED);
@@ -233,7 +245,6 @@ pub(super) fn http_send_request_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
         0
     }
 }
-
 pub(super) fn http_query_info_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     // HttpQueryInfoA(hRequest, infoLevel, buffer, bufferLen, index).
     let (request_handle, info_level, buffer, buffer_len_ptr, _index_ptr) =
@@ -256,7 +267,7 @@ pub(super) fn http_query_info_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
 
     let info = info_level & 0xFFFF;
     let wants_number = (info_level & HTTP_QUERY_FLAG_NUMBER) != 0;
-    if std::env::var("PE_VM_TRACE").is_ok() {
+    if std::env::var("PE_VM_TRACE").is_ok() || std::env::var("PE_VM_TRACE_NET").is_ok() {
         let provided = vm.read_u32(buffer_len_ptr).unwrap_or(0);
         trace_net(&format!(
             "HttpQueryInfoA handle=0x{request_handle:08X} info=0x{info_level:08X} buf=0x{buffer:08X} len={provided}"

@@ -1,8 +1,8 @@
 use crate::pe::PeFile;
 
-use crate::vm::*;
 use super::modules::module_name_from_pe;
 use crate::vm::state::LoadedModule;
+use crate::vm::*;
 
 const NULL_PAGE_LIMIT: u32 = 0x1000;
 const HIGH_NULL_PAGE_START: u32 = 0xFFFF_F000;
@@ -202,7 +202,7 @@ impl Vm {
         Ok(())
     }
 
-    pub(crate) fn write_bytes(&mut self, addr: u32, bytes: &[u8]) -> Result<(), VmError> {
+    pub fn write_bytes(&mut self, addr: u32, bytes: &[u8]) -> Result<(), VmError> {
         if is_null_page(addr, self.base) {
             return Ok(());
         }
@@ -218,6 +218,9 @@ impl Vm {
 
     pub(crate) fn memset(&mut self, addr: u32, value: u8, len: usize) -> Result<(), VmError> {
         if is_null_page(addr, self.base) {
+            return Ok(());
+        }
+        if len == 0 {
             return Ok(());
         }
         let offset = self.addr_to_offset(addr)?;
@@ -300,7 +303,10 @@ impl Vm {
                     break;
                 }
                 if let Ok(ret_addr) = self.read_u32(ebp.wrapping_add(4)) {
-                    eprintln!("[pe_vm]   [ebp+4]=0x{:08X} (from ebp=0x{:08X})", ret_addr, ebp);
+                    eprintln!(
+                        "[pe_vm]   [ebp+4]=0x{:08X} (from ebp=0x{:08X})",
+                        ret_addr, ebp
+                    );
                 }
                 if let Ok(next_ebp) = self.read_u32(ebp) {
                     if next_ebp <= ebp || next_ebp >= self.base + self.memory.len() as u32 {
@@ -391,8 +397,12 @@ impl Vm {
             .map(format_bytes)
             .unwrap_or_else(|| "<none>".to_string());
         let inst = read_inst_bytes(self, self.regs.eip, 8);
+        let stack0 = self.read_u32(self.regs.esp).unwrap_or(0);
+        let stack4 = self.read_u32(self.regs.esp.wrapping_add(4)).unwrap_or(0);
+        let stack8 = self.read_u32(self.regs.esp.wrapping_add(8)).unwrap_or(0);
+        let stackc = self.read_u32(self.regs.esp.wrapping_add(12)).unwrap_or(0);
         eprintln!(
-            "[pe_vm] trace_write {label} addr=0x{addr:08X}..0x{end:08X} len={len} eip=0x{:08X} esp=0x{:08X} eax=0x{:08X} inst={inst} preview={preview}",
+            "[pe_vm] trace_write {label} addr=0x{addr:08X}..0x{end:08X} len={len} eip=0x{:08X} esp=0x{:08X} eax=0x{:08X} inst={inst} preview={preview} [esp]=0x{stack0:08X} [esp+4]=0x{stack4:08X} [esp+8]=0x{stack8:08X} [esp+0xC]=0x{stackc:08X}",
             self.regs.eip,
             self.regs.esp,
             self.regs.eax

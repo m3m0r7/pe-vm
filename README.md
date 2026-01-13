@@ -455,8 +455,9 @@ int main(void) { // Program entry.
   if (!vm) { // Check for VM errors.
     return 1; // Exit failure.
   }
-  pevm_vm_set_path_mapping(vm, "C:\\jra-van", "/Volumes/develop/m3m0r7/jra-van"); // Map paths.
-  pevm_vm_set_registry_from_reg(vm, "/Volumes/develop/m3m0r7/jra-van/registryaa.reg"); // Registry.
+  // Optional: map guest paths or load registry data for your COM server.
+  // pevm_vm_set_path_mapping(vm, "C:\\vendor", "/path/to/vendor");
+  // pevm_vm_set_registry_from_reg(vm, "/path/to/registry.reg");
 
   ComHandle* com = pevm_com_create(); // Create COM runtime.
   ComObjectHandle* obj = pevm_com_create_instance_inproc( // Create COM object.
@@ -474,35 +475,19 @@ int main(void) { // Program entry.
     return 1; // Exit failure.
   }
 
-  PevmComArg init_args[1]; // JVInit args.
-  init_args[0].tag = PEVM_COM_ARG_BSTR; // BSTR arg.
-  init_args[0].value.bstr = "UNKNOWN"; // JVInit sid.
-  int32_t init_rc = pevm_com_object_invoke_i4( // Call JVInit (DISPID 0x4).
+  PevmComArg call_args[2]; // Example args.
+  call_args[0].tag = PEVM_COM_ARG_BSTR; // BSTR arg.
+  call_args[0].value.bstr = "ARG1"; // Example string.
+  call_args[1].tag = PEVM_COM_ARG_I4; // I4 arg.
+  call_args[1].value.i4 = 123; // Example integer.
+  int32_t call_rc = pevm_com_object_invoke_i4( // Invoke method (DISPID 0x1).
       obj,
       vm,
-      0x4,
-      init_args,
-      1);
-  printf("JVInit rc=%d\n", init_rc); // Print result.
+      0x1,
+      call_args,
+      2);
+  printf("Invoke rc=%d\n", call_rc); // Print result.
 
-  PevmComArg open_args[3]; // JVOpen args (dataspec, fromtime, option).
-  open_args[0].tag = PEVM_COM_ARG_BSTR; // BSTR arg.
-  open_args[0].value.bstr = "RACE"; // Dataspec.
-  open_args[1].tag = PEVM_COM_ARG_BSTR; // BSTR arg.
-  open_args[1].value.bstr = "20200101"; // FromDate.
-  open_args[2].tag = PEVM_COM_ARG_I4; // I4 arg.
-  open_args[2].value.i4 = 1; // Option.
-  int32_t open_rc = pevm_com_object_invoke_i4( // Call JVOpen (DISPID 0x7).
-      obj,
-      vm,
-      0x7,
-      open_args,
-      3);
-  printf("JVOpen rc=%d\n", open_rc); // Print result.
-
-  uint32_t read_count = 0; // JVOpen read count.
-  uint32_t download_count = 0; // JVOpen download count.
-  char* last_ts = NULL; // JVOpen last file timestamp.
   size_t out_count = pevm_vm_last_com_out_param_count(vm); // Out param count.
   for (size_t i = 0; i < out_count; ++i) { // Walk out params.
     size_t param_index = 0; // Parameter index.
@@ -511,19 +496,12 @@ int main(void) { // Program entry.
     if (!pevm_vm_last_com_out_param_info(vm, i, &param_index, &vt, NULL, &ptr)) { // Read info.
       continue; // Skip invalid.
     }
-    if (param_index == 3) { // readcount parameter.
-      read_count = pevm_vm_read_u32(vm, ptr); // Read value.
-    } else if (param_index == 4) { // downloadcount parameter.
-      download_count = pevm_vm_read_u32(vm, ptr); // Read value.
-    } else if (param_index == 5) { // lastfiletimestamp parameter.
-      uint32_t bstr_ptr = pevm_vm_read_u32(vm, ptr); // Read BSTR pointer.
-      last_ts = pevm_vm_read_bstr(vm, bstr_ptr); // Read BSTR text.
-    }
-  }
-  printf("ReadCount=%u DownloadCount=%u\n", read_count, download_count); // Print counts.
-  if (last_ts) { // If timestamp is available.
-    printf("LastFileTimestamp=%s\n", last_ts); // Print timestamp.
-    pevm_string_free(last_ts); // Free string.
+    printf(
+        "OutParam[%zu] index=%zu vt=0x%04X ptr=0x%08X\n",
+        i,
+        param_index,
+        (unsigned)vt,
+        (unsigned)ptr);
   }
 
   pevm_com_object_close(obj); // Destroy COM object.

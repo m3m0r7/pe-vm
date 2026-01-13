@@ -136,6 +136,11 @@ pub struct Vm {
     pub(super) file_handles: HashMap<u32, FileHandle>,
     pub(super) file_next_handle: u32,
     pub(super) virtual_files: HashMap<String, Vec<u8>>,
+    pub(super) file_times: HashMap<String, FileTimes>,
+    pub(super) find_handles: HashMap<u32, FindHandle>,
+    pub(super) find_next_handle: u32,
+    pub(super) event_handles: HashMap<u32, EventHandle>,
+    pub(super) event_next_handle: u32,
     pub(super) tls_values: HashMap<u32, u32>,
     pub(super) tls_next_index: u32,
     pub(super) unhandled_exception_filter: u32,
@@ -167,6 +172,34 @@ pub(crate) struct FileHandle {
     pub(crate) cursor: usize,
     pub(crate) readable: bool,
     pub(crate) writable: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FileTimes {
+    pub(crate) creation: u64,
+    pub(crate) access: u64,
+    pub(crate) write: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FindHandle {
+    pub(crate) entries: Vec<FindEntry>,
+    pub(crate) cursor: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FindEntry {
+    pub(crate) name: String,
+    pub(crate) attributes: u32,
+    pub(crate) size: u64,
+    pub(crate) write_time: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct EventHandle {
+    pub(crate) manual_reset: bool,
+    pub(crate) signaled: bool,
+    pub(crate) name: Option<String>,
 }
 
 #[derive(Debug, Clone)]

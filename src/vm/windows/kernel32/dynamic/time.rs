@@ -4,11 +4,7 @@ use std::time::Instant;
 use crate::vm::{Vm, REG_EDX};
 
 pub(super) fn register(vm: &mut Vm) {
-    vm.register_import_any_stdcall(
-        "GetTickCount",
-        crate::vm::stdcall_args(0),
-        get_tick_count,
-    );
+    vm.register_import_any_stdcall("GetTickCount", crate::vm::stdcall_args(0), get_tick_count);
     vm.register_import_any_stdcall(
         "GetTickCount64",
         crate::vm::stdcall_args(0),

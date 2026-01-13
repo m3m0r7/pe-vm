@@ -130,11 +130,7 @@ fn stream_query_interface(vm: &mut Vm, stack_ptr: u32) -> u32 {
     if this == 0 {
         return E_INVALIDARG;
     }
-    if let Some(state) = stream_store()
-        .lock()
-        .expect("stream store")
-        .get_mut(&this)
-    {
+    if let Some(state) = stream_store().lock().expect("stream store").get_mut(&this) {
         state.ref_count = state.ref_count.saturating_add(1);
     }
     let _ = vm.write_u32(out_ptr, this);

@@ -135,11 +135,8 @@ impl Vm {
                                 resolved_addr = Some(module.base.wrapping_add(rva));
                             }
                         } else if let Some(ordinal) = import.ordinal {
-                            if let Some(symbol) = module
-                                .pe
-                                .exports
-                                .iter()
-                                .find(|sym| sym.ordinal == ordinal)
+                            if let Some(symbol) =
+                                module.pe.exports.iter().find(|sym| sym.ordinal == ordinal)
                             {
                                 resolved_addr = Some(module.base.wrapping_add(symbol.rva));
                             }

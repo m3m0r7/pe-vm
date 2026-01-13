@@ -89,7 +89,7 @@ impl BypassSettings {
 struct VmSettings {
     os: Option<Os>,
     architecture: Option<Architecture>,
-    registry_path: Option<String>,
+    registry_paths: Vec<String>,
     renderer: Option<Renderer>,
     paths: PathMapping,
 }
@@ -123,7 +123,14 @@ struct VmSectionRaw {
 struct VmPropertiesRaw {
     os: Option<String>,
     architecture: Option<String>,
-    path: Option<String>,
+    path: Option<RegistryPathRaw>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RegistryPathRaw {
+    Single(String),
+    Multiple(Vec<String>),
 }
 
 #[derive(Default, Deserialize)]
@@ -179,8 +186,8 @@ pub(crate) fn apply_vm_settings(
     if let Some(architecture) = settings.vm.architecture {
         config = config.architecture(architecture);
     }
-    if let Some(path) = settings.vm.registry_path.as_ref() {
-        let registry = load_registry(path)?;
+    if !settings.vm.registry_paths.is_empty() {
+        let registry = load_registry_paths(&settings.vm.registry_paths)?;
         config = config.properties(registry);
     }
     if let Some(renderer) = settings.vm.renderer {
@@ -239,7 +246,12 @@ impl Settings {
                 if let Some(architecture) = properties.architecture {
                     settings.vm.architecture = Some(parse_architecture(&architecture)?);
                 }
-                settings.vm.registry_path = properties.path;
+                if let Some(path) = properties.path {
+                    settings.vm.registry_paths = match path {
+                        RegistryPathRaw::Single(path) => vec![path],
+                        RegistryPathRaw::Multiple(paths) => paths,
+                    };
+                }
             }
             if let Some(renderer) = vm.renderer {
                 settings.vm.renderer = Some(parse_renderer(&renderer)?);
@@ -276,8 +288,8 @@ impl Settings {
         if other.vm.architecture.is_some() {
             self.vm.architecture = other.vm.architecture;
         }
-        if other.vm.registry_path.is_some() {
-            self.vm.registry_path = other.vm.registry_path;
+        if !other.vm.registry_paths.is_empty() {
+            self.vm.registry_paths = other.vm.registry_paths;
         }
         if other.vm.renderer.is_some() {
             self.vm.renderer = other.vm.renderer;
@@ -295,7 +307,7 @@ impl Settings {
     fn is_empty(&self) -> bool {
         self.vm.os.is_none()
             && self.vm.architecture.is_none()
-            && self.vm.registry_path.is_none()
+            && self.vm.registry_paths.is_empty()
             && self.vm.paths.is_empty()
             && self.pe.paths.is_empty()
             && self.sandbox.is_none()
@@ -419,6 +431,31 @@ fn load_registry(path: &str) -> Result<windows::registry::Registry, VmError> {
         return Err(VmError::InvalidConfig("unsupported registry format"));
     };
 
+    Ok(registry)
+}
+
+fn load_registry_paths(paths: &[String]) -> Result<windows::registry::Registry, VmError> {
+    let (first, rest) = paths
+        .split_first()
+        .ok_or(VmError::InvalidConfig("registry path missing"))?;
+    let mut registry = load_registry(first)?;
+    for path in rest {
+        let ext = Path::new(path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("");
+        if ext.eq_ignore_ascii_case("reg") {
+            registry
+                .merge_reg_path(path, windows::registry::RegistryMergeMode::Overwrite)
+                .map_err(|_| VmError::InvalidConfig("registry load failed"))?;
+        } else if ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml") {
+            registry
+                .merge_yaml_path(path, windows::registry::RegistryMergeMode::Overwrite)
+                .map_err(|_| VmError::InvalidConfig("registry load failed"))?;
+        } else {
+            return Err(VmError::InvalidConfig("unsupported registry format"));
+        }
+    }
     Ok(registry)
 }
 

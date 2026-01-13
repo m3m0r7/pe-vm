@@ -379,8 +379,16 @@ fn bit_blt(vm: &mut Vm, stack_ptr: u32) -> u32 {
     if max_width == 0 || max_height == 0 {
         return 0;
     }
-    let width = if cx == 0 { max_width } else { cx.min(max_width) };
-    let height = if cy == 0 { max_height } else { cy.min(max_height) };
+    let width = if cx == 0 {
+        max_width
+    } else {
+        cx.min(max_width)
+    };
+    let height = if cy == 0 {
+        max_height
+    } else {
+        cy.min(max_height)
+    };
     if width == 0 || height == 0 {
         return 0;
     }
@@ -396,7 +404,10 @@ fn bit_blt(vm: &mut Vm, stack_ptr: u32) -> u32 {
             .saturating_add(x.saturating_mul(bpp));
         let mut buffer = Vec::with_capacity(row_bytes);
         for col in 0..row_bytes {
-            let addr = src.bits_ptr.wrapping_add(src_offset).wrapping_add(col as u32);
+            let addr = src
+                .bits_ptr
+                .wrapping_add(src_offset)
+                .wrapping_add(col as u32);
             buffer.push(vm.read_u8(addr).unwrap_or(0));
         }
         let addr = dest.bits_ptr.wrapping_add(dest_offset);

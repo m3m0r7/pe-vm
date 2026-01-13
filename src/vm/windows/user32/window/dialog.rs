@@ -32,8 +32,7 @@ fn get_dlg_item(vm: &mut Vm, stack_ptr: u32) -> u32 {
 ///   - lParam: Additional message-specific information
 /// Returns: Result of message processing (depends on the message)
 fn send_dlg_item_message_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
-    let (_hdlg, _id, _msg, _wparam, _lparam) =
-        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    let (_hdlg, _id, _msg, _wparam, _lparam) = vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
     // Without real controls, return 0 as default
     0
 }

@@ -1,15 +1,15 @@
 //! VM execution core.
 
-mod com;
 mod atl;
+mod com;
 mod env;
 mod exec;
 mod file;
 mod heap;
 mod imports;
 mod init;
-mod modules;
 mod memory;
+mod modules;
 mod paths;
 mod registers;
 mod registry;

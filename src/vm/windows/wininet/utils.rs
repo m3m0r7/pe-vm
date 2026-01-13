@@ -54,6 +54,16 @@ pub(super) fn network_fallback_host(vm: &Vm) -> Option<&str> {
         .and_then(|sandbox| sandbox.network_fallback_host())
 }
 
+pub(super) fn host_header_value(host: &str, port: u16, secure: bool) -> String {
+    // Include port only when non-default for the chosen scheme.
+    let is_default = (secure && port == 443) || (!secure && port == 80) || port == 0;
+    if is_default {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 pub(super) fn ensure_host_header(headers: &str, host: &str) -> String {
     if host.is_empty() {
         return headers.to_string();

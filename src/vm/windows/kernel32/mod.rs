@@ -17,7 +17,7 @@ mod slist;
 pub mod strings;
 mod sync;
 mod thread;
-mod time;
+pub(crate) mod time;
 mod tls;
 
 use crate::vm::Vm;

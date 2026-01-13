@@ -2,6 +2,7 @@ use crate::vm::Vm;
 use crate::vm_args;
 
 use super::constants::{ERROR_INVALID_HANDLE, INVALID_HANDLE_VALUE};
+use crate::vm::windows::kernel32::time::helpers::read_filetime;
 
 pub(super) fn register(vm: &mut Vm) {
     vm.register_import_stdcall(
@@ -74,5 +75,30 @@ fn set_file_pointer_ex(vm: &mut Vm, stack_ptr: u32) -> u32 {
 }
 
 fn set_file_time(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (handle, creation_ptr, access_ptr, write_ptr) =
+        vm_args!(_vm, _stack_ptr; u32, u32, u32, u32);
+    let Some(file) = _vm.file_handles.get(&handle).cloned() else {
+        _vm.set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let path = file.path;
+    let mut times = _vm.file_times.get(&path).copied().unwrap_or_else(|| {
+        let now = crate::vm::windows::kernel32::time::helpers::filetime_now();
+        crate::vm::state::FileTimes {
+            creation: now,
+            access: now,
+            write: now,
+        }
+    });
+    if creation_ptr != 0 {
+        times.creation = read_filetime(_vm, creation_ptr);
+    }
+    if access_ptr != 0 {
+        times.access = read_filetime(_vm, access_ptr);
+    }
+    if write_ptr != 0 {
+        times.write = read_filetime(_vm, write_ptr);
+    }
+    _vm.file_times.insert(path, times);
     1
 }

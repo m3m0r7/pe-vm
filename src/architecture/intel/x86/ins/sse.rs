@@ -8,8 +8,24 @@ pub(crate) fn exec_rm32(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<
     let opcode = vm.read_u8(cursor + 1)?;
     let modrm = decode_modrm(vm, cursor + 2)?;
     match opcode {
-        0x10 => movups_to_xmm(vm, &modrm, prefixes)?, // MOVUPS xmm, r/m128
-        0x11 => movups_from_xmm(vm, &modrm, prefixes)?, // MOVUPS r/m128, xmm
+        0x10 => {
+            if prefixes.repne {
+                movsd_to_xmm(vm, &modrm, prefixes)?; // MOVSD xmm, r/m64
+            } else if prefixes.rep {
+                movss_to_xmm(vm, &modrm, prefixes)?; // MOVSS xmm, r/m32
+            } else {
+                movups_to_xmm(vm, &modrm, prefixes)?; // MOVUPS xmm, r/m128
+            }
+        }
+        0x11 => {
+            if prefixes.repne {
+                movsd_from_xmm(vm, &modrm, prefixes)?; // MOVSD r/m64, xmm
+            } else if prefixes.rep {
+                movss_from_xmm(vm, &modrm, prefixes)?; // MOVSS r/m32, xmm
+            } else {
+                movups_from_xmm(vm, &modrm, prefixes)?; // MOVUPS r/m128, xmm
+            }
+        }
         0x13 => movlps_rm_from_xmm(vm, &modrm, prefixes)?, // MOVLPS m64, xmm
         0x57 => xorps(vm, &modrm, prefixes)?,
         0x60 => punpcklbw(vm, &modrm, prefixes)?, // PUNPCKLBW
@@ -52,6 +68,84 @@ fn movups_from_xmm(
 ) -> Result<(), VmError> {
     // Store 128-bit value from xmm register to r/m
     mov_rm_from_xmm(vm, modrm, prefixes)
+}
+
+fn movsd_to_xmm(
+    vm: &mut Vm,
+    modrm: &super::core::ModRm,
+    prefixes: Prefixes,
+) -> Result<(), VmError> {
+    let mut dst = vm.xmm(modrm.reg);
+    let low = if modrm.mod_bits == 3 {
+        let src = vm.xmm(modrm.rm);
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&src[..8]);
+        u64::from_le_bytes(bytes)
+    } else {
+        let addr = calc_ea(vm, modrm, prefixes.segment_base)?;
+        vm.read_u64(addr)?
+    };
+    dst[..8].copy_from_slice(&low.to_le_bytes());
+    vm.set_xmm(modrm.reg, dst);
+    Ok(())
+}
+
+fn movsd_from_xmm(
+    vm: &mut Vm,
+    modrm: &super::core::ModRm,
+    prefixes: Prefixes,
+) -> Result<(), VmError> {
+    let src = vm.xmm(modrm.reg);
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&src[..8]);
+    if modrm.mod_bits == 3 {
+        let mut dst = vm.xmm(modrm.rm);
+        dst[..8].copy_from_slice(&bytes);
+        vm.set_xmm(modrm.rm, dst);
+    } else {
+        let addr = calc_ea(vm, modrm, prefixes.segment_base)?;
+        vm.write_u64(addr, u64::from_le_bytes(bytes))?;
+    }
+    Ok(())
+}
+
+fn movss_to_xmm(
+    vm: &mut Vm,
+    modrm: &super::core::ModRm,
+    prefixes: Prefixes,
+) -> Result<(), VmError> {
+    let mut dst = vm.xmm(modrm.reg);
+    let low = if modrm.mod_bits == 3 {
+        let src = vm.xmm(modrm.rm);
+        let mut bytes = [0u8; 4];
+        bytes.copy_from_slice(&src[..4]);
+        u32::from_le_bytes(bytes)
+    } else {
+        let addr = calc_ea(vm, modrm, prefixes.segment_base)?;
+        vm.read_u32(addr)?
+    };
+    dst[..4].copy_from_slice(&low.to_le_bytes());
+    vm.set_xmm(modrm.reg, dst);
+    Ok(())
+}
+
+fn movss_from_xmm(
+    vm: &mut Vm,
+    modrm: &super::core::ModRm,
+    prefixes: Prefixes,
+) -> Result<(), VmError> {
+    let src = vm.xmm(modrm.reg);
+    let mut bytes = [0u8; 4];
+    bytes.copy_from_slice(&src[..4]);
+    if modrm.mod_bits == 3 {
+        let mut dst = vm.xmm(modrm.rm);
+        dst[..4].copy_from_slice(&bytes);
+        vm.set_xmm(modrm.rm, dst);
+    } else {
+        let addr = calc_ea(vm, modrm, prefixes.segment_base)?;
+        vm.write_u32(addr, u32::from_le_bytes(bytes))?;
+    }
+    Ok(())
 }
 
 /// MOVLPS m64, xmm (0F 13) - Store low 64 bits from XMM to memory

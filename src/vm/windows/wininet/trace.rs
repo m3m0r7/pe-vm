@@ -2,7 +2,7 @@
 
 const BODY_PREVIEW_LIMIT: usize = 512;
 
-pub(super) fn trace_net(message: &str) {
+pub(crate) fn trace_net(message: &str) {
     if std::env::var("PE_VM_TRACE_NET").is_ok() || std::env::var("PE_VM_TRACE").is_ok() {
         eprintln!("[pe_vm] {message}");
     }

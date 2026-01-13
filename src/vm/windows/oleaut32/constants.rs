@@ -16,6 +16,7 @@ pub(super) const VARIANT_SIZE: usize = 16;
 pub(super) const VT_EMPTY: u16 = 0;
 pub(super) const VT_NULL: u16 = 1;
 pub(super) const VT_I4: u16 = 3;
+pub(super) const VT_BOOL: u16 = 11;
 pub(super) const VT_BSTR: u16 = 8;
 pub(super) const VT_VARIANT: u16 = 12;
 pub(super) const VT_I1: u16 = 16;

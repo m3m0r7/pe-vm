@@ -82,6 +82,20 @@ impl Registry {
         }
     }
 
+    // Delete a key and all of its subkeys. Returns true if anything was removed.
+    pub fn delete_tree(&mut self, key: &str) -> Result<bool, RegistryError> {
+        let key = RegistryKey::parse(key)?;
+        if key.value_name.is_some() {
+            return Err(RegistryError::InvalidKey(
+                "RegDeleteTree expects a key path, not a value".to_string(),
+            ));
+        }
+        let Some(root) = self.hives.get_mut(&key.hive) else {
+            return Ok(false);
+        };
+        Ok(delete_tree_node(root, &key.path, true))
+    }
+
     // Retrieve a value by key string.
     pub fn get(&self, key: &str) -> Result<Option<&RegistryValue>, RegistryError> {
         let key = RegistryKey::parse(key)?;
@@ -211,6 +225,30 @@ fn normalize_segment(segment: &str) -> String {
     segment.to_ascii_uppercase()
 }
 
+fn delete_tree_node(node: &mut RegistryNode, path: &[String], clear_self: bool) -> bool {
+    if path.is_empty() {
+        if clear_self {
+            node.values.clear();
+            node.children.clear();
+            return true;
+        }
+        return false;
+    }
+    let key = normalize_segment(&path[0]);
+    if path.len() == 1 {
+        return node.children.remove(&key).is_some();
+    }
+    if let Some(child) = node.children.get_mut(&key) {
+        let removed = delete_tree_node(child, &path[1..], true);
+        if removed && child.children.is_empty() && child.values.is_empty() {
+            node.children.remove(&key);
+        }
+        removed
+    } else {
+        false
+    }
+}
+
 fn registry_value_len(value: &RegistryValue, wide: bool) -> usize {
     match value {
         RegistryValue::String(text) => {
@@ -323,6 +361,47 @@ mod tests {
         assert!(subkeys.contains(&"APP1".to_string()));
         assert!(subkeys.contains(&"APP2".to_string()));
         assert!(subkeys.contains(&"APP3".to_string()));
+    }
+
+    #[test]
+    fn test_registry_delete_tree() {
+        let mut registry = Registry::new();
+        registry
+            .set(
+                "HKLM\\Software\\Classes\\MyApp\\Settings@Value",
+                RegistryValue::Dword(1),
+            )
+            .unwrap();
+        registry
+            .set(
+                "HKLM\\Software\\Classes\\MyApp\\Child@Value",
+                RegistryValue::String("child".to_string()),
+            )
+            .unwrap();
+
+        assert!(registry
+            .delete_tree("HKLM\\Software\\Classes\\MyApp")
+            .unwrap());
+        assert!(registry
+            .get("HKLM\\Software\\Classes\\MyApp@Value")
+            .unwrap()
+            .is_none());
+        assert!(!registry
+            .subkeys("HKLM\\Software\\Classes")
+            .unwrap()
+            .contains(&"MYAPP".to_string()));
+
+        registry
+            .set(
+                "HKLM\\Software\\Classes\\Another@Value",
+                RegistryValue::String("keep".to_string()),
+            )
+            .unwrap();
+        assert!(registry.delete_tree("HKLM\\Software\\Classes").unwrap());
+        assert!(registry
+            .get("HKLM\\Software\\Classes\\Another@Value")
+            .unwrap()
+            .is_none());
     }
 
     #[test]

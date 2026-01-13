@@ -1,15 +1,25 @@
 //! VARIANT array and argument helpers for COM dispatch.
 
 use crate::vm::windows::oleaut32;
-use crate::vm::windows::oleaut32::typelib::FuncDesc;
+use crate::vm::windows::oleaut32::typelib::{FuncDesc, ParamDesc};
 use crate::vm::{ComOutParam, Vm, VmError};
 
 use super::{ComArg, ComValue};
 use super::{
     DISP_E_PARAMNOTFOUND, DISP_E_TYPEMISMATCH, PARAMFLAG_FIN, PARAMFLAG_FOUT, PARAMFLAG_FRETVAL,
-    VARIANT_SIZE, VT_BSTR, VT_BYREF, VT_EMPTY, VT_ERROR, VT_I1, VT_I4, VT_INT, VT_NULL, VT_UI4,
-    VT_UINT, VT_USERDEFINED, VT_VARIANT,
+    VARIANT_SIZE, VT_BOOL, VT_BSTR, VT_BYREF, VT_EMPTY, VT_ERROR, VT_I1, VT_I4, VT_INT, VT_NULL,
+    VT_UI1, VT_UI4, VT_UINT, VT_USERDEFINED, VT_VARIANT,
 };
+
+const DEFAULT_BYTE_BUFFER_SIZE: usize = 110_000;
+
+fn variant_bool_value(value: bool) -> u32 {
+    if value {
+        0xFFFF
+    } else {
+        0
+    }
+}
 
 // Build a VARIANT array in right-to-left order.
 pub(super) fn build_variant_array(vm: &mut Vm, args: &[ComArg]) -> Result<u32, VmError> {
@@ -19,7 +29,12 @@ pub(super) fn build_variant_array(vm: &mut Vm, args: &[ComArg]) -> Result<u32, V
     let total = args.len() * VARIANT_SIZE;
     let base = vm.alloc_bytes(&vec![0u8; total], 4)?;
     for (index, arg) in args.iter().rev().enumerate() {
-        write_variant(vm, base + (index as u32) * VARIANT_SIZE as u32, arg)?;
+        let addr = base + (index as u32) * VARIANT_SIZE as u32;
+        write_variant(vm, addr, arg)?;
+        if std::env::var("PE_VM_TRACE_COM").is_ok() {
+            let vt = vm.read_u16(addr).unwrap_or(0);
+            eprintln!("[pe_vm] VARIANT[{index}] vt=0x{vt:04X}");
+        }
     }
     Ok(base)
 }
@@ -61,9 +76,45 @@ pub(super) fn build_variant_array_typed(
         return Ok((base, args.len(), Vec::new()));
     }
 
+    let mut arg_slots = vec![None; func.params.len()];
+    let mut required_inputs = Vec::new();
+    let mut optional_inputs = Vec::new();
+    for (index, param) in func.params.iter().enumerate() {
+        let is_retval = (param.flags & PARAMFLAG_FRETVAL) != 0;
+        if is_retval && !fretval_is_input {
+            continue;
+        }
+        if is_out_only(param.flags) {
+            continue;
+        }
+        if is_skippable_input(param) {
+            optional_inputs.push(index);
+        } else {
+            required_inputs.push(index);
+        }
+    }
+    let mut arg_index = 0usize;
+    for index in &required_inputs {
+        if let Some(arg) = args.get(arg_index) {
+            arg_slots[*index] = Some(arg);
+            arg_index += 1;
+        }
+    }
+    for index in &optional_inputs {
+        if let Some(arg) = args.get(arg_index) {
+            arg_slots[*index] = Some(arg);
+            arg_index += 1;
+        } else {
+            break;
+        }
+    }
+    if arg_index < args.len() {
+        let base = build_variant_array(vm, args)?;
+        return Ok((base, args.len(), Vec::new()));
+    }
+
     let mut params = Vec::with_capacity(func.params.len());
     let mut out_params = Vec::new();
-    let mut input_iter = args.iter();
     for (index, param) in func.params.iter().enumerate() {
         let is_retval = (param.flags & PARAMFLAG_FRETVAL) != 0;
         // Skip FRETVAL params unless they should be treated as inputs
@@ -72,9 +123,17 @@ pub(super) fn build_variant_array_typed(
         }
         let out_only = is_out_only(param.flags);
         let in_out = (param.flags & PARAMFLAG_FOUT) != 0 && (param.flags & PARAMFLAG_FIN) != 0;
-        let arg = if out_only { None } else { input_iter.next() };
+        let arg = if out_only { None } else { arg_slots[index] };
         let force_out = out_only || in_out;
-        let (vt, value, out_ptr) = build_param_variant(vm, param.vt, arg, force_out)?;
+        let (vt, value, out_ptr) = if is_byte_buffer_param(param.vt, param.flags) && arg.is_none() {
+            let buffer_len =
+                size_hint_for_param(index, func, &arg_slots).unwrap_or(DEFAULT_BYTE_BUFFER_SIZE);
+            let buffer_len = buffer_len.max(1);
+            let ptr = vm.alloc_bytes(&vec![0u8; buffer_len], 1)?;
+            (param.vt, ptr, Some(ptr))
+        } else {
+            build_param_variant(vm, param.vt, arg, force_out)?
+        };
         if let Some(ptr) = out_ptr {
             out_params.push(ComOutParam {
                 index,
@@ -145,10 +204,17 @@ fn write_variant(vm: &mut Vm, addr: u32, arg: &ComArg) -> Result<(), VmError> {
             vm.write_u16(addr, VT_UI4)?;
             vm.write_u32(addr + 8, *value)?;
         }
+        ComArg::Bool(value) => {
+            vm.write_u16(addr, VT_BOOL)?;
+            vm.write_u16(addr + 8, variant_bool_value(*value) as u16)?;
+        }
         ComArg::BStr(value) => {
             let bstr = oleaut32::alloc_bstr(vm, value)?;
             vm.write_u16(addr, VT_BSTR)?;
             vm.write_u32(addr + 8, bstr)?;
+            if std::env::var("PE_VM_TRACE_COM").is_ok() {
+                eprintln!("[pe_vm] VARIANT BSTR {value}");
+            }
         }
         ComArg::Ansi(_) => {
             return Err(VmError::Com(DISP_E_TYPEMISMATCH));
@@ -171,19 +237,27 @@ fn build_param_variant(
     let base_vt = vt & !VT_BYREF;
     let mut out_ptr = None;
     let value = if let Some(arg) = arg {
-        if base_vt == VT_I1 {
-            if let ComArg::Ansi(text) = arg {
-                let mut bytes = text.as_bytes().to_vec();
-                bytes.push(0);
-                let data_ptr = vm.alloc_bytes(&bytes, 1)?;
-                if (vt & VT_BYREF) != 0 {
-                    out_ptr = Some(data_ptr);
-                    data_ptr
-                } else {
-                    bytes[0] as u32
+        if base_vt == VT_I1 || base_vt == VT_UI1 {
+            let value_u8 = match arg {
+                ComArg::Ansi(text) => text.as_bytes().first().copied().unwrap_or(0),
+                ComArg::I4(value) => *value as u8,
+                ComArg::U32(value) => *value as u8,
+                ComArg::Bool(value) => {
+                    if *value {
+                        1
+                    } else {
+                        0
+                    }
                 }
+                _ => return Err(VmError::Com(DISP_E_TYPEMISMATCH)),
+            };
+            if (vt & VT_BYREF) != 0 {
+                let ptr = alloc_param_buffer(vm, vt)?;
+                write_base_value(vm, base_vt, ptr, value_u8 as u32)?;
+                out_ptr = Some(ptr);
+                value_u8 as u32
             } else {
-                return Err(VmError::Com(DISP_E_TYPEMISMATCH));
+                value_u8 as u32
             }
         } else {
             let base_value = match (base_vt, arg) {
@@ -191,6 +265,11 @@ fn build_param_variant(
                 (VT_I4 | VT_INT | VT_USERDEFINED | VT_NULL, ComArg::U32(value)) => *value,
                 (VT_UI4 | VT_UINT, ComArg::I4(value)) => *value as u32,
                 (VT_UI4 | VT_UINT, ComArg::U32(value)) => *value,
+                (VT_UI1, ComArg::I4(value)) => (*value as u32) & 0xFF,
+                (VT_UI1, ComArg::U32(value)) => value & 0xFF,
+                (VT_BOOL, ComArg::Bool(value)) => variant_bool_value(*value),
+                (VT_BOOL, ComArg::I4(value)) => variant_bool_value(*value != 0),
+                (VT_BOOL, ComArg::U32(value)) => variant_bool_value(*value != 0),
                 (VT_BSTR, ComArg::BStr(text)) => oleaut32::alloc_bstr(vm, text)?,
                 _ => return Err(VmError::Com(DISP_E_TYPEMISMATCH)),
             };
@@ -224,14 +303,22 @@ fn write_variant_raw(vm: &mut Vm, addr: u32, vt: u16, value: u32) -> Result<(), 
     vm.write_u16(addr + 2, 0)?;
     vm.write_u16(addr + 4, 0)?;
     vm.write_u16(addr + 6, 0)?;
-    vm.write_u32(addr + 8, value)?;
+    if vt == VT_BOOL {
+        vm.write_u16(addr + 8, value as u16)?;
+        vm.write_u16(addr + 10, 0)?;
+    } else {
+        vm.write_u32(addr + 8, value)?;
+    }
     vm.write_u32(addr + 12, 0)?;
     Ok(())
 }
 
 fn write_base_value(vm: &mut Vm, base_vt: u16, ptr: u32, value: u32) -> Result<(), VmError> {
     match base_vt {
-        VT_I1 | VT_I4 | VT_INT | VT_UI4 | VT_UINT | VT_BSTR | VT_NULL => vm.write_u32(ptr, value),
+        VT_BOOL => vm.write_u16(ptr, value as u16),
+        VT_I1 | VT_UI1 | VT_I4 | VT_INT | VT_UI4 | VT_UINT | VT_BSTR | VT_NULL => {
+            vm.write_u32(ptr, value)
+        }
         _ => Err(VmError::Com(DISP_E_TYPEMISMATCH)),
     }
 }
@@ -239,7 +326,8 @@ fn write_base_value(vm: &mut Vm, base_vt: u16, ptr: u32, value: u32) -> Result<(
 fn alloc_param_buffer(vm: &mut Vm, vt: u16) -> Result<u32, VmError> {
     let base = vt & !VT_BYREF;
     let size = match base {
-        VT_I1 | VT_I4 | VT_UI4 | VT_BSTR | VT_NULL | VT_INT | VT_UINT => 4,
+        VT_BOOL => 2,
+        VT_I1 | VT_UI1 | VT_I4 | VT_UI4 | VT_BSTR | VT_NULL | VT_INT | VT_UINT => 4,
         VT_VARIANT | VT_USERDEFINED => VARIANT_SIZE,
         _ => 4,
     };
@@ -250,6 +338,50 @@ fn is_out_only(flags: u32) -> bool {
     (flags & PARAMFLAG_FOUT) != 0 && (flags & PARAMFLAG_FIN) == 0
 }
 
+fn is_byte_buffer_param(vt: u16, flags: u32) -> bool {
+    let in_out = (flags & PARAMFLAG_FOUT) != 0 && (flags & PARAMFLAG_FIN) != 0;
+    if !in_out || (vt & VT_BYREF) == 0 {
+        return false;
+    }
+    matches!(vt & !VT_BYREF, VT_I1 | VT_UI1)
+}
+
+fn is_skippable_input(param: &ParamDesc) -> bool {
+    is_byte_buffer_param(param.vt, param.flags)
+}
+
+fn size_hint_for_param(
+    index: usize,
+    func: &FuncDesc,
+    arg_slots: &[Option<&ComArg>],
+) -> Option<usize> {
+    for (idx, param) in func.params.iter().enumerate().skip(index + 1) {
+        let base_vt = param.vt & !VT_BYREF;
+        let is_input = (param.flags & PARAMFLAG_FIN) != 0 && (param.flags & PARAMFLAG_FOUT) == 0;
+        if !is_input || (param.vt & VT_BYREF) != 0 {
+            continue;
+        }
+        if !matches!(
+            base_vt,
+            VT_I4 | VT_UI4 | VT_INT | VT_UINT | VT_USERDEFINED | VT_NULL
+        ) {
+            continue;
+        }
+        let Some(arg) = arg_slots.get(idx).and_then(|value| *value) else {
+            continue;
+        };
+        let len = match arg {
+            ComArg::I4(value) => (*value).max(0) as usize,
+            ComArg::U32(value) => *value as usize,
+            _ => continue,
+        };
+        if len > 0 {
+            return Some(len);
+        }
+    }
+    None
+}
+
 // Read a VARIANT into a COM value.
 pub(super) fn read_variant(vm: &Vm, addr: u32) -> Result<ComValue, VmError> {
     let vt = vm.read_u16(addr)?;
@@ -257,6 +389,11 @@ pub(super) fn read_variant(vm: &Vm, addr: u32) -> Result<ComValue, VmError> {
         VT_EMPTY => Ok(ComValue::Void),
         VT_I4 => Ok(ComValue::I4(vm.read_u32(addr + 8)? as i32)),
         VT_UI4 | VT_INT | VT_UINT => Ok(ComValue::I4(vm.read_u32(addr + 8)? as i32)),
+        VT_BOOL => Ok(ComValue::I4(if vm.read_u16(addr + 8)? != 0 {
+            1
+        } else {
+            0
+        })),
         VT_ERROR => Ok(ComValue::I4(vm.read_u32(addr + 8)? as i32)),
         VT_BSTR => {
             let ptr = vm.read_u32(addr + 8)?;

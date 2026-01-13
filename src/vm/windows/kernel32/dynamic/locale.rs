@@ -95,8 +95,7 @@ fn get_date_format_ex(vm: &mut Vm, stack_ptr: u32) -> u32 {
 }
 
 fn get_locale_info_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
-    let (_locale, lc_type, out_ptr, out_len) =
-        vm_args!(vm, stack_ptr; u32, u32, u32, usize);
+    let (_locale, lc_type, out_ptr, out_len) = vm_args!(vm, stack_ptr; u32, u32, u32, usize);
     let value = locale_info_value(lc_type);
     let required = value.len() + 1;
     if out_ptr == 0 || out_len == 0 {

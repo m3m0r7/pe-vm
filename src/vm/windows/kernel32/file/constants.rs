@@ -19,4 +19,5 @@ pub(super) const TRUNCATE_EXISTING: u32 = 5;
 pub(super) const FILE_BEGIN: u32 = 0;
 
 pub(super) const ERROR_FILE_NOT_FOUND: u32 = 2;
+pub(super) const ERROR_FILE_EXISTS: u32 = 80;
 pub(super) const ERROR_INVALID_HANDLE: u32 = 6;

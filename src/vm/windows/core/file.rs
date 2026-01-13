@@ -1,6 +1,7 @@
 use std::path::Path;
 
-use crate::vm::state::{FileMapping, MappedView};
+use crate::vm::state::{FileMapping, FileTimes, MappedView};
+use crate::vm::windows::kernel32::time::helpers::{filetime_from_system_time, filetime_now};
 use crate::vm::*;
 
 impl Vm {
@@ -14,13 +15,19 @@ impl Vm {
     ) -> Result<u32, VmError> {
         let host_path = self.map_path(guest_path);
         let path = Path::new(&host_path);
-        if create {
+        let exists = self.virtual_files.contains_key(&host_path) || path.exists();
+        if !create && !exists {
+            return Err(VmError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "file not found",
+            )));
+        }
+        if create && !exists {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             let _ = std::fs::OpenOptions::new()
                 .create(true)
-                .truncate(true)
                 .write(true)
                 .open(path);
         }
@@ -30,9 +37,14 @@ impl Vm {
                 .truncate(true)
                 .open(path);
         }
+        if (create && !exists) || truncate {
+            self.file_times.remove(&host_path);
+        }
         let mut data = Vec::new();
         if readable {
-            if let Ok(bytes) = std::fs::read(path) {
+            if let Some(virtual_data) = self.virtual_files.get(&host_path) {
+                data = virtual_data.clone();
+            } else if let Ok(bytes) = std::fs::read(path) {
                 data = bytes;
             }
         }
@@ -42,12 +54,13 @@ impl Vm {
         self.file_handles.insert(
             handle,
             FileHandle {
-                path: host_path,
+                path: host_path.clone(),
                 cursor: 0,
                 readable,
                 writable,
             },
         );
+        self.ensure_file_times(&host_path);
         Ok(handle)
     }
 
@@ -82,34 +95,47 @@ impl Vm {
     pub(crate) fn file_delete(&mut self, guest_path: &str) -> bool {
         let host_path = self.map_path(guest_path);
         self.virtual_files.remove(&host_path);
+        self.file_times.remove(&host_path);
         std::fs::remove_file(host_path).is_ok()
     }
 
     pub(crate) fn file_read(&mut self, handle: u32, len: usize) -> Option<Vec<u8>> {
-        let file = self.file_handles.get_mut(&handle)?;
+        let file = self.file_handles.get(&handle)?;
         if !file.readable {
             return Some(Vec::new());
         }
-        let data = self.virtual_files.get(&file.path)?;
-        let start = file.cursor.min(data.len());
-        let end = (start + len).min(data.len());
-        file.cursor = end;
-        Some(data[start..end].to_vec())
+        let path = file.path.clone();
+        let cursor = file.cursor;
+        let (start, end, chunk) = {
+            let data = self.virtual_files.get(&path)?;
+            let start = cursor.min(data.len());
+            let end = (start + len).min(data.len());
+            (start, end, data[start..end].to_vec())
+        };
+        if let Some(file) = self.file_handles.get_mut(&handle) {
+            file.cursor = end;
+        }
+        self.touch_access_time(&path);
+        Some(chunk)
     }
 
     pub(crate) fn file_write(&mut self, handle: u32, bytes: &[u8]) -> Option<usize> {
-        let file = self.file_handles.get_mut(&handle)?;
+        let file = self.file_handles.get(&handle)?;
         if !file.writable {
             return Some(0);
         }
-        let data = self.virtual_files.entry(file.path.clone()).or_default();
+        let path = file.path.clone();
+        let data = self.virtual_files.entry(path.clone()).or_default();
         let start = file.cursor;
         let end = start + bytes.len();
         if data.len() < end {
             data.resize(end, 0);
         }
         data[start..end].copy_from_slice(bytes);
-        file.cursor = end;
+        if let Some(file) = self.file_handles.get_mut(&handle) {
+            file.cursor = end;
+        }
+        self.touch_write_time(&path);
         Some(bytes.len())
     }
 
@@ -145,10 +171,8 @@ impl Vm {
         let mapping_handle = self.file_mapping_next_handle;
         self.file_mapping_next_handle = self.file_mapping_next_handle.wrapping_add(1);
 
-        self.file_mappings.insert(
-            mapping_handle,
-            FileMapping { file_handle, size },
-        );
+        self.file_mappings
+            .insert(mapping_handle, FileMapping { file_handle, size });
 
         Some(mapping_handle)
     }
@@ -214,5 +238,60 @@ impl Vm {
         } else {
             false
         }
+    }
+
+    fn ensure_file_times(&mut self, host_path: &str) {
+        if self.file_times.contains_key(host_path) {
+            return;
+        }
+        let mut creation = filetime_now();
+        let mut access = creation;
+        let mut write = creation;
+        if let Ok(meta) = std::fs::metadata(host_path) {
+            if let Ok(created) = meta.created() {
+                creation = filetime_from_system_time(created);
+            }
+            if let Ok(modified) = meta.modified() {
+                write = filetime_from_system_time(modified);
+            }
+            if let Ok(accessed) = meta.accessed() {
+                access = filetime_from_system_time(accessed);
+            }
+        }
+        self.file_times.insert(
+            host_path.to_string(),
+            FileTimes {
+                creation,
+                access,
+                write,
+            },
+        );
+    }
+
+    fn touch_access_time(&mut self, host_path: &str) {
+        let now = filetime_now();
+        let entry = self
+            .file_times
+            .entry(host_path.to_string())
+            .or_insert(FileTimes {
+                creation: now,
+                access: now,
+                write: now,
+            });
+        entry.access = now;
+    }
+
+    fn touch_write_time(&mut self, host_path: &str) {
+        let now = filetime_now();
+        let entry = self
+            .file_times
+            .entry(host_path.to_string())
+            .or_insert(FileTimes {
+                creation: now,
+                access: now,
+                write: now,
+            });
+        entry.access = now;
+        entry.write = now;
     }
 }

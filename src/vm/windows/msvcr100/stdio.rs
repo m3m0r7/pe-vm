@@ -1,40 +1,943 @@
-//! Standard I/O function stubs for MSVCR100.dll.
+//! Standard I/O support for MSVCR100.dll (minimal subset used by the VM).
 
 use crate::vm::Vm;
+use crate::{read_str_arg, read_wide_or_utf16le_str, vm_args};
 
 const DLL: &str = "MSVCR100.dll";
+const FILE_STRUCT_SIZE: usize = 12;
+const FLAG_EOF: u32 = 0x1;
+const FLAG_ERROR: u32 = 0x2;
+const FLAG_UNGET: u32 = 0x4;
 
-// File I/O
-define_stub_fn!(DLL, fopen_impl, 0);
-define_stub_fn!(DLL, fopen_s_impl, 0);
-define_stub_fn!(DLL, freopen_impl, 0);
-define_stub_fn!(DLL, freopen_s_impl, 0);
-define_stub_fn!(DLL, fclose_impl, 0);
-define_stub_fn!(DLL, fflush_impl, 0);
-define_stub_fn!(DLL, fread_impl, 0);
-define_stub_fn!(DLL, fread_s_impl, 0);
-define_stub_fn!(DLL, fwrite_impl, 0);
-define_stub_fn!(DLL, fgetc_impl, 0);
-define_stub_fn!(DLL, fgets_impl, 0);
-define_stub_fn!(DLL, fputc_impl, 0);
-define_stub_fn!(DLL, fputs_impl, 0);
+fn parse_mode(mode: &str) -> (bool, bool, bool, bool, bool) {
+    let mut readable = false;
+    let mut writable = false;
+    let mut create = false;
+    let mut truncate = false;
+    let mut append = false;
+    match mode.chars().next().unwrap_or('r') {
+        'r' => readable = true,
+        'w' => {
+            writable = true;
+            create = true;
+            truncate = true;
+        }
+        'a' => {
+            writable = true;
+            create = true;
+            append = true;
+        }
+        _ => {}
+    }
+    if mode.contains('+') {
+        readable = true;
+        writable = true;
+    }
+    (readable, writable, create, truncate, append)
+}
+
+fn read_file_handle(vm: &Vm, file_ptr: u32) -> Option<u32> {
+    if file_ptr == 0 {
+        None
+    } else {
+        vm.read_u32(file_ptr).ok()
+    }
+}
+
+fn get_flags(vm: &Vm, file_ptr: u32) -> u32 {
+    vm.read_u32(file_ptr.wrapping_add(4)).unwrap_or(0)
+}
+
+fn set_flags(vm: &mut Vm, file_ptr: u32, mask: u32, value: bool) {
+    if file_ptr == 0 {
+        return;
+    }
+    let mut flags = get_flags(vm, file_ptr);
+    if value {
+        flags |= mask;
+    } else {
+        flags &= !mask;
+    }
+    let _ = vm.write_u32(file_ptr.wrapping_add(4), flags);
+}
+
+fn clear_error_flags(vm: &mut Vm, file_ptr: u32) {
+    set_flags(vm, file_ptr, FLAG_EOF | FLAG_ERROR, false);
+}
+
+fn take_unget(vm: &mut Vm, file_ptr: u32) -> Option<u8> {
+    if get_flags(vm, file_ptr) & FLAG_UNGET == 0 {
+        return None;
+    }
+    let ch = vm.read_u32(file_ptr.wrapping_add(8)).ok().unwrap_or(0) as u8;
+    set_flags(vm, file_ptr, FLAG_UNGET, false);
+    let _ = vm.write_u32(file_ptr.wrapping_add(8), 0xFFFF_FFFF);
+    Some(ch)
+}
+
+fn set_unget(vm: &mut Vm, file_ptr: u32, ch: u8) {
+    let _ = vm.write_u32(file_ptr.wrapping_add(8), ch as u32);
+    set_flags(vm, file_ptr, FLAG_UNGET, true);
+    set_flags(vm, file_ptr, FLAG_EOF, false);
+}
+
+fn alloc_file(vm: &mut Vm, handle: u32) -> u32 {
+    let file_ptr = vm.heap_alloc(FILE_STRUCT_SIZE);
+    if file_ptr != 0 {
+        let _ = vm.write_u32(file_ptr, handle);
+        let _ = vm.write_u32(file_ptr.wrapping_add(4), 0);
+        let _ = vm.write_u32(file_ptr.wrapping_add(8), 0xFFFF_FFFF);
+    }
+    file_ptr
+}
+
+fn read_bytes(vm: &Vm, ptr: u32, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        out.push(vm.read_u8(ptr.wrapping_add(i as u32)).unwrap_or(0));
+    }
+    out
+}
+
+fn read_stream_into(vm: &mut Vm, file_ptr: u32, buf_ptr: u32, len: usize) -> usize {
+    let Some(handle) = read_file_handle(vm, file_ptr) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return 0;
+    };
+    if len == 0 {
+        return 0;
+    }
+
+    let mut written = 0usize;
+    if let Some(ch) = take_unget(vm, file_ptr) {
+        let _ = vm.write_u8(buf_ptr, ch);
+        written = 1;
+        if len == 1 {
+            return written;
+        }
+    }
+
+    let remaining = len - written;
+    let Some(bytes) = vm.file_read(handle, remaining) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return written;
+    };
+    if bytes.is_empty() {
+        set_flags(vm, file_ptr, FLAG_EOF, true);
+        return written;
+    }
+    let _ = vm.write_bytes(buf_ptr.wrapping_add(written as u32), &bytes);
+    if bytes.len() < remaining {
+        set_flags(vm, file_ptr, FLAG_EOF, true);
+    }
+    written + bytes.len()
+}
+
+fn read_c_string(vm: &Vm, ptr: u32) -> String {
+    if ptr == 0 {
+        return String::new();
+    }
+    let mut out = Vec::new();
+    let mut cursor = ptr;
+    for _ in 0..0x10000 {
+        let byte = vm.read_u8(cursor).unwrap_or(0);
+        if byte == 0 {
+            break;
+        }
+        out.push(byte);
+        cursor = cursor.wrapping_add(1);
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn format_signed(value: i64, width: usize, zero_pad: bool) -> String {
+    if width == 0 {
+        format!("{value}")
+    } else if zero_pad {
+        format!("{value:0width$}")
+    } else {
+        format!("{value:width$}")
+    }
+}
+
+fn format_unsigned(value: u64, width: usize, zero_pad: bool) -> String {
+    if width == 0 {
+        format!("{value}")
+    } else if zero_pad {
+        format!("{value:0width$}")
+    } else {
+        format!("{value:width$}")
+    }
+}
+
+fn format_hex(value: u64, width: usize, zero_pad: bool, upper: bool) -> String {
+    let text = if width == 0 {
+        if upper {
+            format!("{value:X}")
+        } else {
+            format!("{value:x}")
+        }
+    } else if zero_pad {
+        if upper {
+            format!("{value:0width$X}")
+        } else {
+            format!("{value:0width$x}")
+        }
+    } else if upper {
+        format!("{value:width$X}")
+    } else {
+        format!("{value:width$x}")
+    };
+    text
+}
+
+fn format_from_args(vm: &Vm, fmt_ptr: u32, mut arg_ptr: u32, allow_wide: bool) -> String {
+    let fmt = read_c_string(vm, fmt_ptr);
+    let trace_fmt = std::env::var("PE_VM_TRACE_PRINTF")
+        .map(|v| v != "0")
+        .unwrap_or(false);
+    let mut arg_index = 0usize;
+    let mut out = String::new();
+    let mut iter = fmt.as_bytes().iter().peekable();
+    while let Some(&ch) = iter.next() {
+        if ch != b'%' {
+            out.push(ch as char);
+            continue;
+        }
+        if let Some(&b'%') = iter.peek() {
+            iter.next();
+            out.push('%');
+            continue;
+        }
+
+        let mut zero_pad = false;
+        let mut width = 0usize;
+        if let Some(&b'0') = iter.peek() {
+            zero_pad = true;
+            iter.next();
+        }
+        while let Some(&digit) = iter.peek() {
+            if digit.is_ascii_digit() {
+                width = width * 10 + (digit - b'0') as usize;
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        let mut long_mod = false;
+        let mut long_long = false;
+        if let Some(&b'l') = iter.peek() {
+            iter.next();
+            long_mod = true;
+            if let Some(&b'l') = iter.peek() {
+                iter.next();
+                long_long = true;
+            }
+        }
+
+        let spec = iter.next().copied().unwrap_or(0);
+        match spec {
+            b's' => {
+                let ptr = vm.read_u32(arg_ptr).unwrap_or(0);
+                arg_ptr = arg_ptr.wrapping_add(4);
+                let text = if long_mod && allow_wide {
+                    read_wide_or_utf16le_str!(vm, ptr)
+                } else {
+                    read_c_string(vm, ptr)
+                };
+                if trace_fmt {
+                    eprintln!(
+                        "[pe_vm] msvcr100 printf fmt={fmt} idx={arg_index} %%s ptr=0x{ptr:08X} text={text:?}"
+                    );
+                }
+                out.push_str(&text);
+            }
+            b'S' => {
+                let ptr = vm.read_u32(arg_ptr).unwrap_or(0);
+                arg_ptr = arg_ptr.wrapping_add(4);
+                let text = if allow_wide {
+                    read_wide_or_utf16le_str!(vm, ptr)
+                } else {
+                    read_c_string(vm, ptr)
+                };
+                if trace_fmt {
+                    eprintln!(
+                        "[pe_vm] msvcr100 printf fmt={fmt} idx={arg_index} %%S ptr=0x{ptr:08X} text={text:?}"
+                    );
+                }
+                out.push_str(&text);
+            }
+            b'c' => {
+                let value = vm.read_u32(arg_ptr).unwrap_or(0) as u8;
+                arg_ptr = arg_ptr.wrapping_add(4);
+                out.push(value as char);
+            }
+            b'd' | b'i' => {
+                let value = if long_long {
+                    vm.read_u64(arg_ptr).unwrap_or(0) as i64
+                } else {
+                    vm.read_u32(arg_ptr).unwrap_or(0) as i32 as i64
+                };
+                arg_ptr = arg_ptr.wrapping_add(if long_long { 8 } else { 4 });
+                if trace_fmt {
+                    eprintln!(
+                        "[pe_vm] msvcr100 printf fmt={fmt} idx={arg_index} %{ch} value={value}",
+                        ch = spec as char
+                    );
+                }
+                out.push_str(&format_signed(value, width, zero_pad));
+            }
+            b'u' => {
+                let value = if long_long {
+                    vm.read_u64(arg_ptr).unwrap_or(0)
+                } else {
+                    vm.read_u32(arg_ptr).unwrap_or(0) as u64
+                };
+                arg_ptr = arg_ptr.wrapping_add(if long_long { 8 } else { 4 });
+                if trace_fmt {
+                    eprintln!(
+                        "[pe_vm] msvcr100 printf fmt={fmt} idx={arg_index} %{ch} value={value}",
+                        ch = spec as char
+                    );
+                }
+                out.push_str(&format_unsigned(value, width, zero_pad));
+            }
+            b'x' | b'X' => {
+                let value = if long_long {
+                    vm.read_u64(arg_ptr).unwrap_or(0)
+                } else {
+                    vm.read_u32(arg_ptr).unwrap_or(0) as u64
+                };
+                arg_ptr = arg_ptr.wrapping_add(if long_long { 8 } else { 4 });
+                if trace_fmt {
+                    eprintln!(
+                        "[pe_vm] msvcr100 printf fmt={fmt} idx={arg_index} %{ch} value={value}",
+                        ch = spec as char
+                    );
+                }
+                out.push_str(&format_hex(value, width, zero_pad, spec == b'X'));
+            }
+            _ => {}
+        }
+        arg_index += 1;
+    }
+    out
+}
+
+fn format_len_from_args(vm: &Vm, fmt_ptr: u32, args_ptr: u32, allow_wide: bool) -> usize {
+    format_from_args(vm, fmt_ptr, args_ptr, allow_wide).len()
+}
+
+fn snprintf_common(vm: &mut Vm, buffer: u32, size: usize, fmt_ptr: u32, args_ptr: u32) -> u32 {
+    if buffer == 0 || size == 0 {
+        return 0;
+    }
+    let text = format_from_args(vm, fmt_ptr, args_ptr, true);
+    let bytes = text.as_bytes();
+    let max_write = size.saturating_sub(1).min(bytes.len());
+    let _ = vm.write_bytes(buffer, &bytes[..max_write]);
+    let _ = vm.write_u8(buffer.wrapping_add(max_write as u32), 0);
+    bytes.len() as u32
+}
+
+fn fopen_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (path_ptr, mode_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    let path = read_str_arg!(vm, path_ptr);
+    let mode = read_str_arg!(vm, mode_ptr);
+    if path.is_empty() {
+        return 0;
+    }
+    let (readable, writable, create, truncate, append) = parse_mode(&mode);
+    let handle = match vm.file_open(&path, readable, writable, create, truncate) {
+        Ok(h) => h,
+        Err(_) => return 0,
+    };
+    if append {
+        let _ = vm.file_seek(handle, 0, 2);
+    }
+    alloc_file(vm, handle)
+}
+
+fn fopen_s_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (out_ptr, path_ptr, mode_ptr) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    if out_ptr != 0 {
+        let _ = vm.write_u32(out_ptr, 0);
+    }
+    let path = read_str_arg!(vm, path_ptr);
+    let mode = read_str_arg!(vm, mode_ptr);
+    if path.is_empty() || mode.is_empty() {
+        return 22; // EINVAL
+    }
+    let (readable, writable, create, truncate, append) = parse_mode(&mode);
+    let handle = match vm.file_open(&path, readable, writable, create, truncate) {
+        Ok(h) => h,
+        Err(_) => return 2, // ENOENT
+    };
+    if append {
+        let _ = vm.file_seek(handle, 0, 2);
+    }
+    let file_ptr = alloc_file(vm, handle);
+    if file_ptr == 0 {
+        return 12; // ENOMEM
+    }
+    if out_ptr != 0 {
+        let _ = vm.write_u32(out_ptr, file_ptr);
+    }
+    0
+}
+
+fn reopen_file(vm: &mut Vm, file_ptr: u32, path: &str, mode: &str) -> Option<u32> {
+    let (readable, writable, create, truncate, append) = parse_mode(mode);
+    if let Some(handle) = read_file_handle(vm, file_ptr) {
+        let _ = vm.file_close(handle);
+    }
+    let handle = vm
+        .file_open(path, readable, writable, create, truncate)
+        .ok()?;
+    if append {
+        let _ = vm.file_seek(handle, 0, 2);
+    }
+    if file_ptr != 0 {
+        let _ = vm.write_u32(file_ptr, handle);
+        clear_error_flags(vm, file_ptr);
+        set_flags(vm, file_ptr, FLAG_UNGET, false);
+        let _ = vm.write_u32(file_ptr.wrapping_add(8), 0xFFFF_FFFF);
+        Some(file_ptr)
+    } else {
+        let ptr = alloc_file(vm, handle);
+        if ptr == 0 {
+            None
+        } else {
+            Some(ptr)
+        }
+    }
+}
+
+fn freopen_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (path_ptr, mode_ptr, file_ptr) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    let path = read_str_arg!(vm, path_ptr);
+    let mode = read_str_arg!(vm, mode_ptr);
+    if path.is_empty() || mode.is_empty() {
+        return 0;
+    }
+    reopen_file(vm, file_ptr, &path, &mode).unwrap_or(0)
+}
+
+fn freopen_s_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (out_ptr, path_ptr, mode_ptr, file_ptr) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    if out_ptr != 0 {
+        let _ = vm.write_u32(out_ptr, 0);
+    }
+    let path = read_str_arg!(vm, path_ptr);
+    let mode = read_str_arg!(vm, mode_ptr);
+    if path.is_empty() || mode.is_empty() {
+        return 22;
+    }
+    match reopen_file(vm, file_ptr, &path, &mode) {
+        Some(ptr) => {
+            if out_ptr != 0 {
+                let _ = vm.write_u32(out_ptr, ptr);
+            }
+            0
+        }
+        None => 2,
+    }
+}
+
+fn fclose_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (file_ptr,) = vm_args!(vm, stack_ptr; u32);
+    let Some(handle) = read_file_handle(vm, file_ptr) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return u32::MAX;
+    };
+    let ok = vm.file_close(handle);
+    let _ = vm.heap_free(file_ptr);
+    if ok {
+        0
+    } else {
+        u32::MAX
+    }
+}
+
+fn fflush_impl(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0
+}
+
+fn fread_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, size, count, file_ptr) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    if size == 0 || count == 0 {
+        return 0;
+    }
+    let total = match (size as u64).checked_mul(count as u64) {
+        Some(n) => n as usize,
+        None => {
+            set_flags(vm, file_ptr, FLAG_ERROR, true);
+            return 0;
+        }
+    };
+    let bytes_read = read_stream_into(vm, file_ptr, buf_ptr, total);
+    (bytes_read / size as usize) as u32
+}
+
+fn fread_s_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, buf_size, size, count, file_ptr) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    let total = match (size as u64).checked_mul(count as u64) {
+        Some(n) => n,
+        None => {
+            set_flags(vm, file_ptr, FLAG_ERROR, true);
+            return 0;
+        }
+    };
+    if total > buf_size as u64 {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return 0;
+    }
+    let bytes_read = read_stream_into(vm, file_ptr, buf_ptr, total as usize);
+    (bytes_read / size as usize) as u32
+}
+
+fn fwrite_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, size, count, file_ptr) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    if size == 0 || count == 0 {
+        return 0;
+    }
+    let total = match (size as u64).checked_mul(count as u64) {
+        Some(n) => n as usize,
+        None => {
+            set_flags(vm, file_ptr, FLAG_ERROR, true);
+            return 0;
+        }
+    };
+    let data = read_bytes(vm, buf_ptr, total);
+    let Some(handle) = read_file_handle(vm, file_ptr) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return 0;
+    };
+    let Some(written) = vm.file_write(handle, &data) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return 0;
+    };
+    (written / size as usize) as u32
+}
+
+fn read_char(vm: &mut Vm, file_ptr: u32) -> Option<u8> {
+    let Some(handle) = read_file_handle(vm, file_ptr) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return None;
+    };
+    if let Some(ch) = take_unget(vm, file_ptr) {
+        return Some(ch);
+    }
+    let Some(bytes) = vm.file_read(handle, 1) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return None;
+    };
+    if bytes.is_empty() {
+        set_flags(vm, file_ptr, FLAG_EOF, true);
+        return None;
+    }
+    Some(bytes[0])
+}
+
+fn fgetc_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (file_ptr,) = vm_args!(vm, stack_ptr; u32);
+    match read_char(vm, file_ptr) {
+        Some(ch) => ch as u32,
+        None => u32::MAX,
+    }
+}
+
+fn fgets_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, size, file_ptr) = vm_args!(vm, stack_ptr; u32, i32, u32);
+    if size <= 1 {
+        let _ = vm.write_u8(buf_ptr, 0);
+        return buf_ptr;
+    }
+    let mut written = 0usize;
+    while written < (size as usize - 1) {
+        let Some(ch) = read_char(vm, file_ptr) else {
+            break;
+        };
+        let _ = vm.write_u8(buf_ptr.wrapping_add(written as u32), ch);
+        written += 1;
+        if ch == b'\n' {
+            break;
+        }
+    }
+    let _ = vm.write_u8(buf_ptr.wrapping_add(written as u32), 0);
+    if written == 0 {
+        0
+    } else {
+        buf_ptr
+    }
+}
+
+fn fputc_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (ch, file_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    let Some(handle) = read_file_handle(vm, file_ptr) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return u32::MAX;
+    };
+    let byte = ch as u8;
+    let Some(_) = vm.file_write(handle, &[byte]) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return u32::MAX;
+    };
+    byte as u32
+}
+
+fn fputs_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (str_ptr, file_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    let text = read_str_arg!(vm, str_ptr);
+    let Some(handle) = read_file_handle(vm, file_ptr) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return u32::MAX;
+    };
+    let Some(_) = vm.file_write(handle, text.as_bytes()) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return u32::MAX;
+    };
+    0
+}
+
+fn sprintf_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, fmt_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    let args_ptr = stack_ptr.wrapping_add(12);
+    snprintf_common(vm, buf_ptr, usize::MAX, fmt_ptr, args_ptr)
+}
+
+fn sprintf_s_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, size, fmt_ptr) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    let args_ptr = stack_ptr.wrapping_add(16);
+    snprintf_common(vm, buf_ptr, size as usize, fmt_ptr, args_ptr)
+}
+
+fn sprintf_l_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, fmt_ptr, _locale) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    let args_ptr = stack_ptr.wrapping_add(20);
+    snprintf_common(vm, buf_ptr, usize::MAX, fmt_ptr, args_ptr)
+}
+
+fn sprintf_s_l_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, size, fmt_ptr, _locale) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    let args_ptr = stack_ptr.wrapping_add(24);
+    snprintf_common(vm, buf_ptr, size as usize, fmt_ptr, args_ptr)
+}
+
+fn sprintf_p_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    sprintf_impl(vm, stack_ptr)
+}
+
+fn sprintf_p_l_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    sprintf_l_impl(vm, stack_ptr)
+}
+
+fn snprintf_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, size, fmt_ptr) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    let args_ptr = stack_ptr.wrapping_add(16);
+    snprintf_common(vm, buf_ptr, size as usize, fmt_ptr, args_ptr)
+}
+
+fn snprintf_s_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, size_buffer, _count, fmt_ptr) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    let args_ptr = stack_ptr.wrapping_add(20);
+    snprintf_common(vm, buf_ptr, size_buffer as usize, fmt_ptr, args_ptr)
+}
+
+fn snprintf_l_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, size, fmt_ptr, _locale) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    let args_ptr = stack_ptr.wrapping_add(24);
+    snprintf_common(vm, buf_ptr, size as usize, fmt_ptr, args_ptr)
+}
+
+fn snprintf_s_l_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, size_buffer, _count, fmt_ptr, _locale) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    let args_ptr = stack_ptr.wrapping_add(28);
+    snprintf_common(vm, buf_ptr, size_buffer as usize, fmt_ptr, args_ptr)
+}
+
+fn snprintf_c_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    snprintf_impl(vm, stack_ptr)
+}
+
+fn snprintf_c_l_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    snprintf_l_impl(vm, stack_ptr)
+}
+
+fn vsnprintf_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, size, fmt_ptr, args) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    snprintf_common(vm, buf_ptr, size as usize, fmt_ptr, args)
+}
+
+fn vsnprintf_s_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, size_buffer, _count, fmt_ptr, args) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    snprintf_common(vm, buf_ptr, size_buffer as usize, fmt_ptr, args)
+}
+
+fn vsnprintf_l_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, size, fmt_ptr, _locale, args) = vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    snprintf_common(vm, buf_ptr, size as usize, fmt_ptr, args)
+}
+
+fn vsnprintf_s_l_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, size_buffer, _count, fmt_ptr, _locale, args) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32, u32);
+    snprintf_common(vm, buf_ptr, size_buffer as usize, fmt_ptr, args)
+}
+
+fn vsnprintf_c_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    vsnprintf_impl(vm, stack_ptr)
+}
+
+fn vsnprintf_c_l_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    vsnprintf_l_impl(vm, stack_ptr)
+}
+
+fn vsprintf_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, fmt_ptr, args) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    snprintf_common(vm, buf_ptr, usize::MAX, fmt_ptr, args)
+}
+
+fn vsprintf_s_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, size, fmt_ptr, args) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    snprintf_common(vm, buf_ptr, size as usize, fmt_ptr, args)
+}
+
+fn vsprintf_l_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, fmt_ptr, _locale, args) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    snprintf_common(vm, buf_ptr, usize::MAX, fmt_ptr, args)
+}
+
+fn vsprintf_s_l_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, size, fmt_ptr, _locale, args) = vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    snprintf_common(vm, buf_ptr, size as usize, fmt_ptr, args)
+}
+
+fn vsprintf_p_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    vsprintf_impl(vm, stack_ptr)
+}
+
+fn vsprintf_p_l_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    vsprintf_l_impl(vm, stack_ptr)
+}
+
+fn scprintf_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (fmt_ptr,) = vm_args!(vm, stack_ptr; u32);
+    let args_ptr = stack_ptr.wrapping_add(8);
+    format_len_from_args(vm, fmt_ptr, args_ptr, true) as u32
+}
+
+fn scprintf_l_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (fmt_ptr, _locale) = vm_args!(vm, stack_ptr; u32, u32);
+    let args_ptr = stack_ptr.wrapping_add(12);
+    format_len_from_args(vm, fmt_ptr, args_ptr, true) as u32
+}
+
+fn scprintf_p_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    scprintf_impl(vm, stack_ptr)
+}
+
+fn scprintf_p_l_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    scprintf_l_impl(vm, stack_ptr)
+}
+
+fn vscprintf_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (fmt_ptr, args_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    format_len_from_args(vm, fmt_ptr, args_ptr, true) as u32
+}
+
+fn vscprintf_l_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (fmt_ptr, _locale, args_ptr) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    format_len_from_args(vm, fmt_ptr, args_ptr, true) as u32
+}
+
+fn vscprintf_p_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    vscprintf_impl(vm, stack_ptr)
+}
+
+fn vscprintf_p_l_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    vscprintf_l_impl(vm, stack_ptr)
+}
+
+fn ungetc_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (ch, file_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    if ch == u32::MAX {
+        return u32::MAX;
+    }
+    let Some(handle) = read_file_handle(vm, file_ptr) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return u32::MAX;
+    };
+    if let Some(file) = vm.file_handles.get(&handle) {
+        if file.cursor > 0 {
+            let _ = vm.file_seek(handle, -1, 1);
+        }
+    }
+    set_unget(vm, file_ptr, ch as u8);
+    ch
+}
+
+fn fseek_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (file_ptr, offset, origin) = vm_args!(vm, stack_ptr; u32, i32, u32);
+    let Some(handle) = read_file_handle(vm, file_ptr) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return u32::MAX;
+    };
+    set_flags(vm, file_ptr, FLAG_UNGET, false);
+    set_flags(vm, file_ptr, FLAG_EOF, false);
+    if vm.file_seek(handle, offset as i64, origin).is_some() {
+        0
+    } else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        u32::MAX
+    }
+}
+
+fn fseeki64_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let file_ptr = vm.read_u32(stack_ptr.wrapping_add(4)).unwrap_or(0);
+    let offset = vm.read_u64(stack_ptr.wrapping_add(8)).unwrap_or(0) as i64;
+    let origin = vm.read_u32(stack_ptr.wrapping_add(16)).unwrap_or(0);
+    let Some(handle) = read_file_handle(vm, file_ptr) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return u32::MAX;
+    };
+    set_flags(vm, file_ptr, FLAG_UNGET, false);
+    set_flags(vm, file_ptr, FLAG_EOF, false);
+    if vm.file_seek(handle, offset as i64, origin).is_some() {
+        0
+    } else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        u32::MAX
+    }
+}
+
+fn ftell_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (file_ptr,) = vm_args!(vm, stack_ptr; u32);
+    let Some(handle) = read_file_handle(vm, file_ptr) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return u32::MAX;
+    };
+    let Some(file) = vm.file_handles.get(&handle) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return u32::MAX;
+    };
+    let mut pos = file.cursor as i64;
+    if get_flags(vm, file_ptr) & FLAG_UNGET != 0 && pos > 0 {
+        pos -= 1;
+    }
+    pos as u32
+}
+
+fn ftelli64_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (file_ptr,) = vm_args!(vm, stack_ptr; u32);
+    let Some(handle) = read_file_handle(vm, file_ptr) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return u32::MAX;
+    };
+    let Some(file) = vm.file_handles.get(&handle) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return u32::MAX;
+    };
+    let mut pos = file.cursor as i64;
+    if get_flags(vm, file_ptr) & FLAG_UNGET != 0 && pos > 0 {
+        pos -= 1;
+    }
+    let value = pos as u64;
+    vm.regs.edx = (value >> 32) as u32;
+    value as u32
+}
+
+fn fsetpos_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (file_ptr, pos_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    let pos = vm.read_u64(pos_ptr).unwrap_or(0) as i64;
+    let Some(handle) = read_file_handle(vm, file_ptr) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return u32::MAX;
+    };
+    if vm.file_seek(handle, pos, 0).is_some() {
+        clear_error_flags(vm, file_ptr);
+        set_flags(vm, file_ptr, FLAG_UNGET, false);
+        0
+    } else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        u32::MAX
+    }
+}
+
+fn fgetpos_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (file_ptr, pos_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    let Some(handle) = read_file_handle(vm, file_ptr) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return u32::MAX;
+    };
+    let Some(file) = vm.file_handles.get(&handle) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return u32::MAX;
+    };
+    let mut pos = file.cursor as u64;
+    if get_flags(vm, file_ptr) & FLAG_UNGET != 0 && pos > 0 {
+        pos -= 1;
+    }
+    let _ = vm.write_u64(pos_ptr, pos);
+    0
+}
+
+fn rewind_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (file_ptr,) = vm_args!(vm, stack_ptr; u32);
+    let Some(handle) = read_file_handle(vm, file_ptr) else {
+        set_flags(vm, file_ptr, FLAG_ERROR, true);
+        return u32::MAX;
+    };
+    let _ = vm.file_seek(handle, 0, 0);
+    clear_error_flags(vm, file_ptr);
+    set_flags(vm, file_ptr, FLAG_UNGET, false);
+    let _ = vm.write_u32(file_ptr.wrapping_add(8), 0xFFFF_FFFF);
+    0
+}
+
+fn feof_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (file_ptr,) = vm_args!(vm, stack_ptr; u32);
+    if get_flags(vm, file_ptr) & FLAG_EOF != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn ferror_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (file_ptr,) = vm_args!(vm, stack_ptr; u32);
+    if get_flags(vm, file_ptr) & FLAG_ERROR != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn clearerr_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (file_ptr,) = vm_args!(vm, stack_ptr; u32);
+    clear_error_flags(vm, file_ptr);
+    0
+}
+
+fn clearerr_s_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (file_ptr,) = vm_args!(vm, stack_ptr; u32);
+    if file_ptr == 0 {
+        22
+    } else {
+        clear_error_flags(vm, file_ptr);
+        0
+    }
+}
+
+// Unused/wide/temporary helpers remain stubbed
 define_stub_fn!(DLL, fgetwc_impl, 0);
 define_stub_fn!(DLL, fgetws_impl, 0);
 define_stub_fn!(DLL, fputwc_impl, 0);
 define_stub_fn!(DLL, fputws_impl, 0);
-define_stub_fn!(DLL, ungetc_impl, 0);
 define_stub_fn!(DLL, ungetwc_impl, 0);
-define_stub_fn!(DLL, fseek_impl, 0);
-define_stub_fn!(DLL, fseeki64_impl, 0);
-define_stub_fn!(DLL, ftell_impl, 0);
-define_stub_fn!(DLL, ftelli64_impl, 0);
-define_stub_fn!(DLL, fsetpos_impl, 0);
-define_stub_fn!(DLL, fgetpos_impl, 0);
-define_stub_fn!(DLL, rewind_impl, 0);
-define_stub_fn!(DLL, feof_impl, 0);
-define_stub_fn!(DLL, ferror_impl, 0);
-define_stub_fn!(DLL, clearerr_impl, 0);
-define_stub_fn!(DLL, clearerr_s_impl, 0);
 define_stub_fn!(DLL, setbuf_impl, 0);
 define_stub_fn!(DLL, setvbuf_impl, 0);
 define_stub_fn!(DLL, tmpfile_impl, 0);
@@ -115,12 +1018,6 @@ define_stub_fn!(DLL, fwprintf_l_impl, 0);
 define_stub_fn!(DLL, fwprintf_s_l_impl, 0);
 define_stub_fn!(DLL, fwprintf_p_impl, 0);
 define_stub_fn!(DLL, fwprintf_p_l_impl, 0);
-define_stub_fn!(DLL, sprintf_impl, 0);
-define_stub_fn!(DLL, sprintf_s_impl, 0);
-define_stub_fn!(DLL, sprintf_l_impl, 0);
-define_stub_fn!(DLL, sprintf_s_l_impl, 0);
-define_stub_fn!(DLL, sprintf_p_impl, 0);
-define_stub_fn!(DLL, sprintf_p_l_impl, 0);
 define_stub_fn!(DLL, swprintf_impl, 0);
 define_stub_fn!(DLL, swprintf_s_impl, 0);
 define_stub_fn!(DLL, swprintf_c_impl, 0);
@@ -129,20 +1026,11 @@ define_stub_fn!(DLL, swprintf_l_impl, 0);
 define_stub_fn!(DLL, swprintf_s_l_impl, 0);
 define_stub_fn!(DLL, swprintf_p_impl, 0);
 define_stub_fn!(DLL, swprintf_p_l_impl, 0);
-define_stub_fn!(DLL, snprintf_impl, 0);
-define_stub_fn!(DLL, snprintf_s_impl, 0);
-define_stub_fn!(DLL, snprintf_l_impl, 0);
-define_stub_fn!(DLL, snprintf_s_l_impl, 0);
-define_stub_fn!(DLL, snprintf_c_impl, 0);
-define_stub_fn!(DLL, snprintf_c_l_impl, 0);
 define_stub_fn!(DLL, snwprintf_impl, 0);
 define_stub_fn!(DLL, snwprintf_s_impl, 0);
 define_stub_fn!(DLL, snwprintf_l_impl, 0);
 define_stub_fn!(DLL, snwprintf_s_l_impl, 0);
-define_stub_fn!(DLL, scprintf_impl, 0);
-define_stub_fn!(DLL, scprintf_l_impl, 0);
-define_stub_fn!(DLL, scprintf_p_impl, 0);
-define_stub_fn!(DLL, scprintf_p_l_impl, 0);
+// length-only printf helpers
 define_stub_fn!(DLL, scwprintf_impl, 0);
 define_stub_fn!(DLL, scwprintf_l_impl, 0);
 define_stub_fn!(DLL, scwprintf_p_impl, 0);
@@ -185,12 +1073,6 @@ define_stub_fn!(DLL, vfwprintf_l_impl, 0);
 define_stub_fn!(DLL, vfwprintf_s_l_impl, 0);
 define_stub_fn!(DLL, vfwprintf_p_impl, 0);
 define_stub_fn!(DLL, vfwprintf_p_l_impl, 0);
-define_stub_fn!(DLL, vsprintf_impl, 0);
-define_stub_fn!(DLL, vsprintf_s_impl, 0);
-define_stub_fn!(DLL, vsprintf_l_impl, 0);
-define_stub_fn!(DLL, vsprintf_s_l_impl, 0);
-define_stub_fn!(DLL, vsprintf_p_impl, 0);
-define_stub_fn!(DLL, vsprintf_p_l_impl, 0);
 define_stub_fn!(DLL, vswprintf_impl, 0);
 define_stub_fn!(DLL, vswprintf_s_impl, 0);
 define_stub_fn!(DLL, vswprintf_c_impl, 0);
@@ -199,20 +1081,10 @@ define_stub_fn!(DLL, vswprintf_l_impl, 0);
 define_stub_fn!(DLL, vswprintf_s_l_impl, 0);
 define_stub_fn!(DLL, vswprintf_p_impl, 0);
 define_stub_fn!(DLL, vswprintf_p_l_impl, 0);
-define_stub_fn!(DLL, vsnprintf_impl, 0);
-define_stub_fn!(DLL, vsnprintf_s_impl, 0);
-define_stub_fn!(DLL, vsnprintf_l_impl, 0);
-define_stub_fn!(DLL, vsnprintf_s_l_impl, 0);
-define_stub_fn!(DLL, vsnprintf_c_impl, 0);
-define_stub_fn!(DLL, vsnprintf_c_l_impl, 0);
 define_stub_fn!(DLL, vsnwprintf_impl, 0);
 define_stub_fn!(DLL, vsnwprintf_s_impl, 0);
 define_stub_fn!(DLL, vsnwprintf_l_impl, 0);
 define_stub_fn!(DLL, vsnwprintf_s_l_impl, 0);
-define_stub_fn!(DLL, vscprintf_impl, 0);
-define_stub_fn!(DLL, vscprintf_l_impl, 0);
-define_stub_fn!(DLL, vscprintf_p_impl, 0);
-define_stub_fn!(DLL, vscprintf_p_l_impl, 0);
 define_stub_fn!(DLL, vscwprintf_impl, 0);
 define_stub_fn!(DLL, vscwprintf_l_impl, 0);
 define_stub_fn!(DLL, vscwprintf_p_impl, 0);

@@ -6,10 +6,7 @@ const MODULE_ALIGN: u32 = 0x1000;
 
 pub(crate) fn module_filename(path: &str) -> String {
     let trimmed = path.trim_end_matches(['\\', '/']);
-    let name = trimmed
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(trimmed);
+    let name = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
     if name.is_empty() {
         "module.dll".to_string()
     } else {
@@ -32,7 +29,9 @@ fn normalize_module_path(path: &str) -> String {
 
 fn looks_absolute_guest_path(path: &str) -> bool {
     let bytes = path.as_bytes();
-    bytes.get(1) == Some(&b':') || path.starts_with("\\\\") || path.starts_with("//")
+    bytes.get(1) == Some(&b':')
+        || path.starts_with("\\\\")
+        || path.starts_with("//")
         || path.starts_with('\\')
         || path.starts_with('/')
 }

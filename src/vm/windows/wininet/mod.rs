@@ -3,9 +3,9 @@
 pub const DLL_NAME: &str = "WININET.dll";
 
 mod client;
-mod http;
+pub(crate) mod http;
 mod store;
-mod trace;
+pub(crate) mod trace;
 mod types;
 mod utils;
 

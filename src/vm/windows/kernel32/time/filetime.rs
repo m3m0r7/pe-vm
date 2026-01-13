@@ -53,6 +53,11 @@ fn get_system_time_as_filetime(vm: &mut Vm, stack_ptr: u32) -> u32 {
 
     let ticks = filetime_now();
     write_filetime(vm, filetime_ptr, ticks);
+    if std::env::var("PE_VM_TRACE_TIME").is_ok() {
+        eprintln!(
+            "[pe_vm] GetSystemTimeAsFileTime ptr=0x{filetime_ptr:08X} ticks=0x{ticks:016X}"
+        );
+    }
 
     0
 }
@@ -86,6 +91,19 @@ fn file_time_to_system_time(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let ticks = read_filetime(vm, filetime_ptr);
     let parts = parts_from_filetime(ticks);
     write_system_time(vm, time_ptr, &parts);
+    if std::env::var("PE_VM_TRACE_TIME").is_ok() {
+        eprintln!(
+            "[pe_vm] FileTimeToSystemTime file=0x{filetime_ptr:08X} time=0x{time_ptr:08X} ticks=0x{ticks:016X} year={} month={} day={} hour={} min={} sec={} ms={} wday={}",
+            parts.year,
+            parts.month,
+            parts.day,
+            parts.hour,
+            parts.minute,
+            parts.second,
+            parts.millis,
+            parts.weekday
+        );
+    }
     1
 }
 

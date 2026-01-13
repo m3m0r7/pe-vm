@@ -5,11 +5,146 @@
 //! maintain proper state for critical sections.
 
 use crate::define_stub_fn;
+use crate::vm::state::EventHandle;
 use crate::vm::windows::kernel32::DLL_NAME;
 use crate::vm::Vm;
+use crate::vm_args;
 
-define_stub_fn!(DLL_NAME, create_event_a, 1);
-define_stub_fn!(DLL_NAME, set_event, 1);
+const CREATE_EVENT_MANUAL_RESET: u32 = 0x0000_0001;
+const CREATE_EVENT_INITIAL_SET: u32 = 0x0000_0002;
+const WAIT_OBJECT_0: u32 = 0x0000_0000;
+const WAIT_TIMEOUT: u32 = 0x0000_0102;
+const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+fn alloc_event_handle(vm: &mut Vm) -> u32 {
+    let handle = vm.event_next_handle;
+    vm.event_next_handle = vm.event_next_handle.wrapping_add(1);
+    handle
+}
+
+fn find_event_by_name(vm: &Vm, name: &str) -> Option<u32> {
+    vm.event_handles
+        .iter()
+        .find(|(_, event)| event.name.as_deref() == Some(name))
+        .map(|(handle, _)| *handle)
+}
+
+fn create_event_common(
+    vm: &mut Vm,
+    manual_reset: bool,
+    initial_state: bool,
+    name: Option<String>,
+) -> u32 {
+    if let Some(name) = name.as_ref() {
+        if let Some(existing) = find_event_by_name(vm, name) {
+            vm.set_last_error(ERROR_ALREADY_EXISTS);
+            return existing;
+        }
+    }
+    let handle = alloc_event_handle(vm);
+    vm.event_handles.insert(
+        handle,
+        EventHandle {
+            manual_reset,
+            signaled: initial_state,
+            name,
+        },
+    );
+    vm.set_last_error(0);
+    handle
+}
+
+fn create_event_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_attrs, manual_reset, initial_state, name_ptr) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    let name = if name_ptr == 0 {
+        None
+    } else {
+        let text = read_wide_or_utf16le_str!(vm, name_ptr);
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    };
+    create_event_common(vm, manual_reset != 0, initial_state != 0, name)
+}
+
+fn create_event_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    create_event_a(vm, stack_ptr)
+}
+
+fn create_event_ex_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_attrs, name_ptr, flags, _access) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    let manual_reset = (flags & CREATE_EVENT_MANUAL_RESET) != 0;
+    let initial_state = (flags & CREATE_EVENT_INITIAL_SET) != 0;
+    let name = if name_ptr == 0 {
+        None
+    } else {
+        let text = read_wide_or_utf16le_str!(vm, name_ptr);
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    };
+    create_event_common(vm, manual_reset, initial_state, name)
+}
+
+fn open_event_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_access, _inherit, name_ptr) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    if name_ptr == 0 {
+        vm.set_last_error(ERROR_FILE_NOT_FOUND);
+        return 0;
+    }
+    let name = read_wide_or_utf16le_str!(vm, name_ptr);
+    if let Some(handle) = find_event_by_name(vm, &name) {
+        vm.set_last_error(0);
+        handle
+    } else {
+        vm.set_last_error(ERROR_FILE_NOT_FOUND);
+        0
+    }
+}
+
+fn open_event_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    open_event_a(vm, stack_ptr)
+}
+
+fn set_event(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (handle,) = vm_args!(vm, stack_ptr; u32);
+    if let Some(event) = vm.event_handles.get_mut(&handle) {
+        event.signaled = true;
+        1
+    } else {
+        0
+    }
+}
+
+fn reset_event(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (handle,) = vm_args!(vm, stack_ptr; u32);
+    if let Some(event) = vm.event_handles.get_mut(&handle) {
+        event.signaled = false;
+        1
+    } else {
+        0
+    }
+}
+
+fn pulse_event(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (handle,) = vm_args!(vm, stack_ptr; u32);
+    if let Some(event) = vm.event_handles.get_mut(&handle) {
+        event.signaled = true;
+        if !event.manual_reset {
+            event.signaled = false;
+        }
+        1
+    } else {
+        0
+    }
+}
 
 // Critical Section implementation
 // CRITICAL_SECTION structure (simplified for single-threaded VM):
@@ -145,8 +280,7 @@ fn set_critical_section_spin_count(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
 }
 
 // Additional stubs
-define_stub_fn!(DLL_NAME, create_event_w, 1);
-define_stub_fn!(DLL_NAME, create_event_ex_a, 1);
+// CreateEventW/CreateEventExA implemented above.
 define_stub_fn!(DLL_NAME, create_mutex_a, 1);
 define_stub_fn!(DLL_NAME, create_mutex_w, 1);
 define_stub_fn!(DLL_NAME, create_mutex_ex_a, 1);
@@ -161,15 +295,7 @@ define_stub_fn!(DLL_NAME, create_semaphore_ex_w, 1);
 define_stub_fn!(DLL_NAME, open_semaphore_a, 1);
 define_stub_fn!(DLL_NAME, open_semaphore_w, 1);
 define_stub_fn!(DLL_NAME, release_semaphore, 1);
-define_stub_fn!(DLL_NAME, open_event_a, 1);
-define_stub_fn!(DLL_NAME, open_event_w, 1);
-define_stub_fn!(DLL_NAME, reset_event, 1);
-define_stub_fn!(DLL_NAME, pulse_event, 1);
-define_stub_fn!(DLL_NAME, wait_for_multiple_objects, 0);
-define_stub_fn!(DLL_NAME, wait_for_multiple_objects_ex, 0);
-define_stub_fn!(DLL_NAME, wait_for_single_object_ex, 0);
-define_stub_fn!(DLL_NAME, signal_object_and_wait, 0);
-define_stub_fn!(DLL_NAME, sleep_ex, 0);
+// OpenEvent/ResetEvent/PulseEvent implemented above.
 
 // SRW locks and condition variables
 define_stub_fn!(DLL_NAME, initialize_srw_lock, 0);
@@ -498,11 +624,82 @@ pub fn register(vm: &mut Vm) {
 
 // These have actual implementation (run_pending_threads)
 fn wait_for_single_object(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (handle, _timeout) = vm_args!(vm, _stack_ptr; u32, u32);
+    if let Some(event) = vm.event_handles.get_mut(&handle) {
+        if event.signaled {
+            if !event.manual_reset {
+                event.signaled = false;
+            }
+            return WAIT_OBJECT_0;
+        }
+        return WAIT_TIMEOUT;
+    }
+    let _ = vm.run_pending_threads();
+    WAIT_OBJECT_0
+}
+
+fn sleep(vm: &mut Vm, _stack_ptr: u32) -> u32 {
     let _ = vm.run_pending_threads();
     0
 }
 
-fn sleep(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+fn wait_for_multiple_objects(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (count, handles_ptr, wait_all, _timeout) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    if count == 0 || handles_ptr == 0 {
+        return WAIT_FAILED;
+    }
+    let wait_all = wait_all != 0;
+    let mut found_index = None;
+    for index in 0..count {
+        let handle = vm
+            .read_u32(handles_ptr.wrapping_add(index * 4))
+            .unwrap_or(0);
+        if let Some(event) = vm.event_handles.get(&handle) {
+            if event.signaled {
+                found_index = Some(index);
+            } else if wait_all {
+                return WAIT_TIMEOUT;
+            }
+        } else if wait_all {
+            return WAIT_TIMEOUT;
+        }
+    }
+    if wait_all {
+        return WAIT_OBJECT_0;
+    }
+    if let Some(index) = found_index {
+        let handle = vm
+            .read_u32(handles_ptr.wrapping_add(index * 4))
+            .unwrap_or(0);
+        if let Some(event) = vm.event_handles.get_mut(&handle) {
+            if !event.manual_reset {
+                event.signaled = false;
+            }
+        }
+        return WAIT_OBJECT_0.wrapping_add(index);
+    }
+    WAIT_TIMEOUT
+}
+
+fn wait_for_multiple_objects_ex(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    wait_for_multiple_objects(vm, stack_ptr)
+}
+
+fn wait_for_single_object_ex(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    wait_for_single_object(vm, stack_ptr)
+}
+
+fn signal_object_and_wait(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (signal_handle, _wait_handle, _timeout, _alertable) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    if let Some(event) = vm.event_handles.get_mut(&signal_handle) {
+        event.signaled = true;
+    }
+    let _ = vm.run_pending_threads();
+    WAIT_OBJECT_0
+}
+
+fn sleep_ex(vm: &mut Vm, _stack_ptr: u32) -> u32 {
     let _ = vm.run_pending_threads();
     0
 }

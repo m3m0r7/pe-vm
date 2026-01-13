@@ -103,6 +103,18 @@ pub(super) fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         DLL_NAME,
+        "RegDeleteTreeA",
+        crate::vm::stdcall_args(2),
+        reg_delete_tree_a,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "RegDeleteTreeW",
+        crate::vm::stdcall_args(2),
+        reg_delete_tree_w,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
         "RegEnumKeyExA",
         crate::vm::stdcall_args(8),
         reg_enum_key_ex_a,
@@ -153,9 +165,11 @@ fn reg_open_key_ex(vm: &mut Vm, stack_ptr: u32, api: &str, wide: bool) -> u32 {
     if let Some(redirected) = redirect_wow6432_key(vm, &path) {
         path = redirected;
     }
-    if std::env::var("PE_VM_TRACE").is_ok() {
+    let trace_key =
+        std::env::var("PE_VM_TRACE").is_ok() || std::env::var("PE_VM_TRACE_REGKEYS").is_ok();
+    if trace_key {
         eprintln!("[pe_vm] {api}: {path} (hkey=0x{hkey:08X} subkey_ptr=0x{subkey_ptr:08X})");
-        if subkey_ptr != 0 {
+        if subkey_ptr != 0 && std::env::var("PE_VM_TRACE").is_ok() {
             let raw = read_raw_bytes(vm, subkey_ptr, 128);
             let ascii = read_raw_ascii(vm, subkey_ptr, 128);
             eprintln!("[pe_vm] {api} subkey raw: {raw}");
@@ -164,7 +178,9 @@ fn reg_open_key_ex(vm: &mut Vm, stack_ptr: u32, api: &str, wide: bool) -> u32 {
             let window_raw = read_raw_bytes(vm, window_start, 192);
             let window_ascii = read_raw_ascii(vm, window_start, 192);
             eprintln!("[pe_vm] {api} subkey window @0x{window_start:08X} raw: {window_raw}");
-            eprintln!("[pe_vm] {api} subkey window @0x{window_start:08X} ascii: {window_ascii}");
+            eprintln!(
+                "[pe_vm] {api} subkey window @0x{window_start:08X} ascii: {window_ascii}"
+            );
         }
     }
     let handle = vm.registry_open_handle(path);
@@ -205,6 +221,44 @@ fn reg_create_key_ex(vm: &mut Vm, stack_ptr: u32, api: &str, wide: bool) -> u32 
     let handle = vm.registry_open_handle(path);
     let _ = vm.write_u32(out_ptr, handle);
     ERROR_SUCCESS
+}
+
+fn reg_delete_tree_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    reg_delete_tree(vm, stack_ptr, "RegDeleteTreeA", false)
+}
+
+fn reg_delete_tree_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    reg_delete_tree(vm, stack_ptr, "RegDeleteTreeW", true)
+}
+
+fn reg_delete_tree(vm: &mut Vm, stack_ptr: u32, api: &str, wide: bool) -> u32 {
+    let (hkey, subkey_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    let prefix = match registry_prefix(vm, hkey) {
+        Ok(value) => value,
+        Err(_) => return ERROR_FILE_NOT_FOUND,
+    };
+    let subkey = if subkey_ptr == 0 {
+        String::new()
+    } else if wide {
+        read_string_arg_w(vm, subkey_ptr)
+    } else {
+        read_string_arg_a(vm, subkey_ptr)
+    };
+    let mut path = join_key(&prefix, &subkey);
+    if let Some(redirected) = redirect_wow6432_key(vm, &path) {
+        path = redirected;
+    }
+    if std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] {api}: {path}");
+    }
+    let Some(registry) = get_registry_mut(vm) else {
+        return ERROR_FILE_NOT_FOUND;
+    };
+    match registry.delete_tree(&path) {
+        Ok(true) => ERROR_SUCCESS,
+        Ok(false) => ERROR_FILE_NOT_FOUND,
+        Err(_) => ERROR_FILE_NOT_FOUND,
+    }
 }
 
 fn reg_query_value_ex_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -261,12 +315,10 @@ fn reg_query_value_ex(vm: &mut Vm, stack_ptr: u32, api: &str, wide: bool) -> u32
         None => return ERROR_FILE_NOT_FOUND,
     };
     let resolved = resolve_registry_value(vm, registry, &key);
-    let fallback_empty = resolved.is_none()
-        && value_name.is_some()
-        && (registry.stats(&prefix, wide).is_ok()
-            || redirect_wow6432_key(vm, &prefix)
-                .map(|redirected| registry.stats(&redirected, wide).is_ok())
-                .unwrap_or(false));
+    if std::env::var("PE_VM_TRACE_REGKEYS").is_ok() {
+        let status = if resolved.is_some() { "HIT" } else { "MISS" };
+        eprintln!("[pe_vm] {api} {status}: {key}");
+    }
 
     let (value_type, bytes) = match resolved {
         Some(value) => match value {
@@ -297,17 +349,7 @@ fn reg_query_value_ex(vm: &mut Vm, stack_ptr: u32, api: &str, wide: bool) -> u32
             }
             RegistryValue::Binary(bytes) => (REG_BINARY, bytes.clone()),
         },
-        None => {
-            if !fallback_empty {
-                return ERROR_FILE_NOT_FOUND;
-            }
-            let bytes = if wide {
-                encode_wide_string("")
-            } else {
-                vec![0u8]
-            };
-            (REG_SZ, bytes)
-        }
+        None => return ERROR_FILE_NOT_FOUND,
     };
 
     if std::env::var("PE_VM_TRACE_REGVAL").is_ok() {
@@ -327,10 +369,15 @@ fn reg_query_value_ex(vm: &mut Vm, stack_ptr: u32, api: &str, wide: bool) -> u32
     if type_ptr != 0 {
         let _ = vm.write_u32(type_ptr, value_type);
     }
+    let requested_raw = if size_ptr == 0 {
+        0
+    } else {
+        vm.read_u32(size_ptr).unwrap_or(0)
+    };
     let requested_size = if size_ptr == 0 {
         None
     } else {
-        Some(vm.read_u32(size_ptr).unwrap_or(0) as usize)
+        Some(requested_raw as usize)
     };
     if size_ptr != 0 {
         let _ = vm.write_u32(size_ptr, bytes.len() as u32);
@@ -615,7 +662,7 @@ fn reg_query_info_key(vm: &mut Vm, stack_ptr: u32, api: &str, wide: bool) -> u32
         Err(_) => return ERROR_FILE_NOT_FOUND,
     };
 
-    if std::env::var("PE_VM_TRACE").is_ok() {
+    if std::env::var("PE_VM_TRACE").is_ok() || std::env::var("PE_VM_TRACE_REGKEYS").is_ok() {
         eprintln!(
             "[pe_vm] {api}: {query_prefix} subkeys={} values={}",
             stats.subkey_count, stats.value_count

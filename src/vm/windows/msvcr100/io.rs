@@ -1,11 +1,45 @@
-//! Low-level I/O function stubs for MSVCR100.dll.
+//! Low-level I/O for MSVCR100.dll (minimal subset used by the VM).
 
+use crate::read_wide_or_utf16le_str;
 use crate::vm::Vm;
+use crate::vm_args;
 
 const DLL: &str = "MSVCR100.dll";
 
-// Low-level file I/O
-define_stub_fn!(DLL, open_impl, 0);
+fn read_c_string(vm: &Vm, ptr: u32) -> String {
+    if ptr == 0 {
+        return String::new();
+    }
+    let mut out = Vec::new();
+    let mut cursor = ptr;
+    for _ in 0..0x10000 {
+        let byte = vm.read_u8(cursor).unwrap_or(0);
+        if byte == 0 {
+            break;
+        }
+        out.push(byte);
+        cursor = cursor.wrapping_add(1);
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn open_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    // int _open(const char *path, int oflag, int pmode)
+    let (path_ptr, oflag, _pmode) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    let path = read_c_string(vm, path_ptr);
+    if path.is_empty() {
+        return u32::MAX;
+    }
+    let access = oflag & 0x3;
+    let readable = access != 0x1; // not O_WRONLY
+    let writable = access != 0x0; // not O_RDONLY
+    let create = (oflag & 0x100) != 0 || (oflag & 0x200) != 0;
+    let truncate = (oflag & 0x200) != 0;
+    match vm.file_open(&path, readable, writable, create, truncate) {
+        Ok(handle) => handle,
+        Err(_) => u32::MAX,
+    }
+}
 define_stub_fn!(DLL, wopen_impl, 0);
 define_stub_fn!(DLL, sopen_impl, 0);
 define_stub_fn!(DLL, sopen_s_impl, 0);
@@ -13,13 +47,123 @@ define_stub_fn!(DLL, wsopen_impl, 0);
 define_stub_fn!(DLL, wsopen_s_impl, 0);
 define_stub_fn!(DLL, creat_impl, 0);
 define_stub_fn!(DLL, wcreat_impl, 0);
-define_stub_fn!(DLL, close_impl, 0);
-define_stub_fn!(DLL, read_impl, 0);
-define_stub_fn!(DLL, write_impl, 0);
-define_stub_fn!(DLL, lseek_impl, 0);
-define_stub_fn!(DLL, lseeki64_impl, 0);
-define_stub_fn!(DLL, tell_impl, 0);
-define_stub_fn!(DLL, telli64_impl, 0);
+
+fn close_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (handle,) = vm_args!(vm, stack_ptr; u32);
+    if vm.file_close(handle) {
+        0
+    } else {
+        u32::MAX
+    }
+}
+
+fn read_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (handle, buf_ptr, count) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    if count == 0 {
+        return 0;
+    }
+    let Some(bytes) = vm.file_read(handle, count as usize) else {
+        return u32::MAX;
+    };
+    let _ = vm.write_bytes(buf_ptr, &bytes);
+    bytes.len() as u32
+}
+
+fn write_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (handle, buf_ptr, count) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    if count == 0 {
+        return 0;
+    }
+    let mut data = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        data.push(vm.read_u8(buf_ptr.wrapping_add(i)).unwrap_or(0));
+    }
+    vm.file_write(handle, &data).unwrap_or(0) as u32
+}
+
+fn lseek_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (handle, offset, origin) = vm_args!(vm, stack_ptr; u32, i32, u32);
+    match vm.file_seek(handle, offset as i64, origin) {
+        Some(pos) => pos as u32,
+        None => u32::MAX,
+    }
+}
+
+fn lseeki64_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let handle = vm.read_u32(stack_ptr.wrapping_add(4)).unwrap_or(0);
+    let offset = vm.read_u64(stack_ptr.wrapping_add(8)).unwrap_or(0) as i64;
+    let origin = vm.read_u32(stack_ptr.wrapping_add(16)).unwrap_or(0);
+    match vm.file_seek(handle, offset, origin) {
+        Some(pos) => {
+            vm.regs.edx = (pos >> 32) as u32;
+            pos as u32
+        }
+        None => {
+            vm.regs.edx = u32::MAX;
+            u32::MAX
+        }
+    }
+}
+
+fn tell_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (handle,) = vm_args!(vm, stack_ptr; u32);
+    vm.file_handles
+        .get(&handle)
+        .map(|f| f.cursor as u32)
+        .unwrap_or(u32::MAX)
+}
+
+fn telli64_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (handle,) = vm_args!(vm, stack_ptr; u32);
+    let pos = vm.file_handles.get(&handle).map(|f| f.cursor as u64);
+    match pos {
+        Some(value) => {
+            vm.regs.edx = (value >> 32) as u32;
+            value as u32
+        }
+        None => {
+            vm.regs.edx = u32::MAX;
+            u32::MAX
+        }
+    }
+}
+
+fn access_common(vm: &mut Vm, path: &str, _mode: i32, errno_style: bool) -> u32 {
+    if path.is_empty() {
+        return if errno_style { 22 } else { u32::MAX };
+    }
+    if vm.file_exists(path) {
+        0
+    } else if errno_style {
+        2 // ENOENT
+    } else {
+        u32::MAX
+    }
+}
+
+fn access_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (path_ptr, mode) = vm_args!(vm, stack_ptr; u32, i32);
+    let path = read_c_string(vm, path_ptr);
+    access_common(vm, &path, mode, false)
+}
+
+fn access_s_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (path_ptr, mode) = vm_args!(vm, stack_ptr; u32, i32);
+    let path = read_c_string(vm, path_ptr);
+    access_common(vm, &path, mode, true)
+}
+
+fn waccess_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (path_ptr, mode) = vm_args!(vm, stack_ptr; u32, i32);
+    let path = read_wide_or_utf16le_str!(vm, path_ptr);
+    access_common(vm, &path, mode, false)
+}
+
+fn waccess_s_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (path_ptr, mode) = vm_args!(vm, stack_ptr; u32, i32);
+    let path = read_wide_or_utf16le_str!(vm, path_ptr);
+    access_common(vm, &path, mode, true)
+}
 define_stub_fn!(DLL, dup_impl, 0);
 define_stub_fn!(DLL, dup2_impl, 0);
 define_stub_fn!(DLL, eof_impl, 0);
@@ -35,10 +179,6 @@ define_stub_fn!(DLL, umask_impl, 0);
 define_stub_fn!(DLL, umask_s_impl, 0);
 define_stub_fn!(DLL, unlink_impl, 0);
 define_stub_fn!(DLL, wunlink_impl, 0);
-define_stub_fn!(DLL, access_impl, 0);
-define_stub_fn!(DLL, access_s_impl, 0);
-define_stub_fn!(DLL, waccess_impl, 0);
-define_stub_fn!(DLL, waccess_s_impl, 0);
 define_stub_fn!(DLL, chmod_impl, 0);
 define_stub_fn!(DLL, wchmod_impl, 0);
 define_stub_fn!(DLL, mktemp_impl, 0);

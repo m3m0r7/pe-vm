@@ -1,5 +1,5 @@
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use crate::pe::PeFile;
 
@@ -68,7 +68,7 @@ impl Vm {
                     let already_hit = TRACE_EIP_ONCE_HIT.swap(true, Ordering::SeqCst);
                     if !trace_eip_once_enabled() || !already_hit {
                         eprintln!(
-                            "[pe_vm] trace_eip hit eip=0x{:08X} eax=0x{:08X} ecx=0x{:08X} edx=0x{:08X} ebx=0x{:08X} esp=0x{:08X} ebp=0x{:08X} esi=0x{:08X} edi=0x{:08X}",
+                            "[pe_vm] trace_eip hit eip=0x{:08X} eax=0x{:08X} ecx=0x{:08X} edx=0x{:08X} ebx=0x{:08X} esp=0x{:08X} ebp=0x{:08X} esi=0x{:08X} edi=0x{:08X} cf={} zf={} sf={} of={} df={}",
                             self.regs.eip,
                             self.regs.eax,
                             self.regs.ecx,
@@ -77,7 +77,12 @@ impl Vm {
                             self.regs.esp,
                             self.regs.ebp,
                             self.regs.esi,
-                            self.regs.edi
+                            self.regs.edi,
+                            self.flags.cf,
+                            self.flags.zf,
+                            self.flags.sf,
+                            self.flags.of,
+                            self.flags.df
                         );
                     }
                 }
@@ -353,7 +358,10 @@ fn trace_eip_once_enabled() -> bool {
 
 fn parse_trace_eip(value: &str) -> Option<u32> {
     let trimmed = value.trim();
-    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
         return u32::from_str_radix(hex, 16).ok();
     }
     if let Ok(parsed) = trimmed.parse::<u32>() {

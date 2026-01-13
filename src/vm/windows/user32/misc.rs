@@ -115,7 +115,8 @@ fn load_image_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     };
     let width = if cx == 0 { bmp.width } else { cx };
     let height = if cy == 0 { bmp.height } else { cy };
-    let Some((handle, _)) = gdi32::create_bitmap(_vm, width, height, bmp.bit_count, Some(&bmp.bits))
+    let Some((handle, _)) =
+        gdi32::create_bitmap(_vm, width, height, bmp.bit_count, Some(&bmp.bits))
     else {
         return 0;
     };

@@ -9,7 +9,7 @@ use std::net::{
 use std::time::Duration;
 
 use super::constants::{
-    AF_INET, INVALID_SOCKET, SOCK_DGRAM, SOCK_STREAM, SOCKET_ERROR, WSADATA_SIZE, WSADATA_VERSION,
+    AF_INET, INVALID_SOCKET, SOCKET_ERROR, SOCK_DGRAM, SOCK_STREAM, WSADATA_SIZE, WSADATA_VERSION,
     WSAEINVAL, WSAENOTSOCK, WSAEWOULDBLOCK,
 };
 use super::store::{
@@ -111,21 +111,19 @@ pub(super) fn connect(vm: &mut Vm, stack_ptr: u32) -> u32 {
                     log_connect(&target_host, port);
                     socket.connect(addr).is_ok()
                 }
-                SocketState::PendingTcp { .. } => {
-                    match TcpStream::connect(addr) {
-                        Ok(stream) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                            info.state = SocketState::TcpStream(std::sync::Arc::new(stream));
-                            log_connect(&target_host, port);
-                            true
-                        }
-                        Err(err) => {
-                            trace_net(&format!("WSA connect failed addr={addr} err={err}"));
-                            false
-                        }
+                SocketState::PendingTcp { .. } => match TcpStream::connect(addr) {
+                    Ok(stream) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        info.state = SocketState::TcpStream(std::sync::Arc::new(stream));
+                        log_connect(&target_host, port);
+                        true
                     }
-                }
+                    Err(err) => {
+                        trace_net(&format!("WSA connect failed addr={addr} err={err}"));
+                        false
+                    }
+                },
                 SocketState::TcpStream(_) => false,
                 _ => false,
             }) else {
@@ -159,7 +157,10 @@ pub(super) fn accept(vm: &mut Vm, stack_ptr: u32) -> u32 {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
             let new_handle = alloc_socket();
-            register_socket(new_handle, SocketState::TcpStream(std::sync::Arc::new(stream)));
+            register_socket(
+                new_handle,
+                SocketState::TcpStream(std::sync::Arc::new(stream)),
+            );
             if addr_ptr != 0 {
                 if let SocketAddr::V4(addr) = addr {
                     let _ = write_sockaddr_in(vm, addr_ptr, addr.ip(), addr.port());
@@ -189,9 +190,7 @@ pub(super) fn htonl(vm: &mut Vm, stack_ptr: u32) -> u32 {
 pub(super) fn htons(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (value,) = vm_args!(vm, stack_ptr; u32);
     let swapped = (value as u16).to_be();
-    trace_net(&format!(
-        "WSA htons value=0x{value:08X} -> 0x{swapped:04X}"
-    ));
+    trace_net(&format!("WSA htons value=0x{value:08X} -> 0x{swapped:04X}"));
     swapped as u32
 }
 

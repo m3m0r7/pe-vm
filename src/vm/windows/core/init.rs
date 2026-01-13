@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 use crate::architecture::intel::x86::X86Executor;
 use crate::pe::ResourceDirectory;
 
+use super::modules::module_filename;
 use crate::vm::state::FpuState;
 use crate::vm::*;
-use super::modules::module_filename;
 
 impl Vm {
     pub fn new(config: VmConfig) -> Result<Self, VmError> {
@@ -51,6 +51,11 @@ impl Vm {
             file_handles: HashMap::new(),
             file_next_handle: 0x2000,
             virtual_files: HashMap::new(),
+            file_times: HashMap::new(),
+            find_handles: HashMap::new(),
+            find_next_handle: 0x4000_0000,
+            event_handles: HashMap::new(),
+            event_next_handle: 0x5000_0000,
             tls_values: HashMap::new(),
             tls_next_index: 1,
             unhandled_exception_filter: 0,

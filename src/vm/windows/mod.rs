@@ -28,8 +28,8 @@ pub mod ucrt;
 pub mod user32;
 pub mod vcruntime;
 pub mod version;
-pub mod wininet;
 pub mod winhttp;
+pub mod wininet;
 pub mod ws2_32;
 pub mod wtsapi32;
 

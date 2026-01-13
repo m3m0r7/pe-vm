@@ -20,12 +20,7 @@ pub(super) fn system_time_to_variant_time(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let second = vm.read_u16(time_ptr + 12).unwrap_or(0) as u32;
     let millis = vm.read_u16(time_ptr + 14).unwrap_or(0) as u32;
 
-    if !is_valid_date(year, month, day)
-        || hour > 23
-        || minute > 59
-        || second > 59
-        || millis > 999
-    {
+    if !is_valid_date(year, month, day) || hour > 23 || minute > 59 || second > 59 || millis > 999 {
         return 0;
     }
 
@@ -34,6 +29,18 @@ pub(super) fn system_time_to_variant_time(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let time_secs = (hour * 3600 + minute * 60 + second) as f64 + (millis as f64 / 1000.0);
     let variant = days as f64 + (time_secs / SECS_PER_DAY);
     let _ = vm.write_bytes(out, &variant.to_le_bytes());
+    if std::env::var("PE_VM_TRACE_TIME").is_ok() {
+        eprintln!(
+            "[pe_vm] SystemTimeToVariantTime time=0x{time_ptr:08X} out=0x{out:08X} y={} m={} d={} h={} min={} s={} ms={} v={variant}",
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            millis
+        );
+    }
     1
 }
 
@@ -54,13 +61,18 @@ pub(super) fn variant_time_to_system_time(vm: &mut Vm, stack_ptr: u32) -> u32 {
         );
     }
     let out = vm.read_u32(stack_ptr + 4 + 8).unwrap_or(0);
-    if out == 0 {
-        return 1;
-    }
     let low = vm.read_u32(stack_ptr + 4).unwrap_or(0) as u64;
     let high = vm.read_u32(stack_ptr + 8).unwrap_or(0) as u64;
     let bits = low | (high << 32);
     let value = f64::from_bits(bits);
+    if std::env::var("PE_VM_TRACE_TIME").is_ok() {
+        eprintln!(
+            "[pe_vm] VariantTimeToSystemTime entry out=0x{out:08X} v={value}"
+        );
+    }
+    if out == 0 {
+        return 0;
+    }
     if !value.is_finite() {
         return 0;
     }
@@ -114,6 +126,18 @@ pub(super) fn variant_time_to_system_time(vm: &mut Vm, stack_ptr: u32) -> u32 {
         (millis as u16).to_le_bytes()[1],
     ];
     let _ = vm.write_bytes(out, &systemtime);
+    if std::env::var("PE_VM_TRACE_TIME").is_ok() {
+        eprintln!(
+            "[pe_vm] VariantTimeToSystemTime out=0x{out:08X} v={value} y={} m={} d={} h={} min={} s={} ms={}",
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            millis
+        );
+    }
     1
 }
 

@@ -301,8 +301,7 @@ mod tests {
     fn test_redirect_wow6432_key_deep_path() {
         let vm = create_x86_vm();
         // Deep paths should still be redirected
-        let result =
-            redirect_wow6432_key(&vm, "HKLM\\Software\\Vendor\\Product\\SubKey@ValueName");
+        let result = redirect_wow6432_key(&vm, "HKLM\\Software\\Vendor\\Product\\SubKey@ValueName");
         assert_eq!(
             result,
             Some("HKLM\\Software\\WOW6432Node\\Vendor\\Product\\SubKey@ValueName".to_string())
@@ -314,9 +313,6 @@ mod tests {
         let vm = create_x86_vm();
         // Should be case-insensitive
         let result = redirect_wow6432_key(&vm, "hklm\\SOFTWARE\\App");
-        assert_eq!(
-            result,
-            Some("hklm\\SOFTWARE\\WOW6432Node\\App".to_string())
-        );
+        assert_eq!(result, Some("hklm\\SOFTWARE\\WOW6432Node\\App".to_string()));
     }
 }

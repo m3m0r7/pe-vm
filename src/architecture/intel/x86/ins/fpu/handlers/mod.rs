@@ -7,9 +7,9 @@ mod fistp;
 mod fld;
 mod fldcw;
 mod fmul;
-mod fsub;
 mod fstcw;
 mod fstp;
+mod fsub;
 
 use crate::vm::{Vm, VmError, REG_EAX};
 
@@ -250,10 +250,7 @@ pub(crate) fn exec(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), V
         FpuInstruction::Frndint => {
             let value = vm.fpu_st(0)?;
             if std::env::var("PE_VM_TRACE_FPU").is_ok() {
-                eprintln!(
-                    "[pe_vm] FRNDINT value={value} eip=0x{:08X}",
-                    vm.eip()
-                );
+                eprintln!("[pe_vm] FRNDINT value={value} eip=0x{:08X}", vm.eip());
             }
             vm.fpu_set_st(0, value.round())?;
         }

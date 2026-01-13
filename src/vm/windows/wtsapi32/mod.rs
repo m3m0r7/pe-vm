@@ -17,9 +17,7 @@ fn wts_open_server_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (server_name_ptr,) = vm_args!(vm, stack_ptr; u32);
 
     if std::env::var("PE_VM_TRACE").is_ok() {
-        eprintln!(
-            "[pe_vm] WTSOpenServerA: pServerName=0x{server_name_ptr:08X}"
-        );
+        eprintln!("[pe_vm] WTSOpenServerA: pServerName=0x{server_name_ptr:08X}");
     }
 
     // Return a dummy handle for both local (NULL) and remote servers

@@ -2,22 +2,194 @@
 #![allow(dead_code)]
 
 use crate::vm::Vm;
+use crate::vm_args;
 
 const DLL: &str = "MSVCR100.dll";
 
-// String functions
-define_stub_fn!(DLL, strcpy_impl, 0);
+// String functions (implement a small useful subset, leave the rest as stubs)
+fn strlen_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (ptr,) = vm_args!(vm, sp; u32);
+    if ptr == 0 {
+        return 0;
+    }
+    let mut len = 0u32;
+    loop {
+        let byte = vm.read_u8(ptr.wrapping_add(len)).unwrap_or(0);
+        if byte == 0 {
+            break;
+        }
+        len = len.wrapping_add(1);
+    }
+    len
+}
+
+fn strnlen_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (ptr, max_len) = vm_args!(vm, sp; u32, u32);
+    if ptr == 0 || max_len == 0 {
+        return 0;
+    }
+    let mut len = 0u32;
+    while len < max_len {
+        let byte = vm.read_u8(ptr.wrapping_add(len)).unwrap_or(0);
+        if byte == 0 {
+            break;
+        }
+        len = len.wrapping_add(1);
+    }
+    len
+}
+
+fn strcpy_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (dest, src) = vm_args!(vm, sp; u32, u32);
+    if dest == 0 || src == 0 {
+        return dest;
+    }
+    let mut buf = Vec::new();
+    let mut idx = 0u32;
+    loop {
+        let byte = vm.read_u8(src.wrapping_add(idx)).unwrap_or(0);
+        buf.push(byte);
+        idx = idx.wrapping_add(1);
+        if byte == 0 {
+            break;
+        }
+    }
+    let _ = vm.write_bytes(dest, &buf);
+    dest
+}
+
+fn strncpy_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (dest, src, count) = vm_args!(vm, sp; u32, u32, u32);
+    if dest == 0 || src == 0 || count == 0 {
+        return dest;
+    }
+    let mut buf = Vec::with_capacity(count as usize);
+    let mut idx = 0u32;
+    while idx < count {
+        let byte = vm.read_u8(src.wrapping_add(idx)).unwrap_or(0);
+        if byte == 0 {
+            break;
+        }
+        buf.push(byte);
+        idx = idx.wrapping_add(1);
+    }
+    while idx < count {
+        buf.push(0);
+        idx = idx.wrapping_add(1);
+    }
+    let _ = vm.write_bytes(dest, &buf);
+    dest
+}
+
+fn strcat_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (dest, src) = vm_args!(vm, sp; u32, u32);
+    if dest == 0 || src == 0 {
+        return dest;
+    }
+    let dest_len = strlen_impl(vm, sp);
+    let mut idx = 0u32;
+    loop {
+        let byte = vm.read_u8(src.wrapping_add(idx)).unwrap_or(0);
+        let _ = vm.write_u8(dest.wrapping_add(dest_len + idx), byte);
+        idx = idx.wrapping_add(1);
+        if byte == 0 {
+            break;
+        }
+    }
+    dest
+}
+
+fn strncat_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (dest, src, count) = vm_args!(vm, sp; u32, u32, u32);
+    if dest == 0 || src == 0 || count == 0 {
+        return dest;
+    }
+    let dest_len = strlen_impl(vm, sp);
+    let mut idx = 0u32;
+    while idx < count {
+        let byte = vm.read_u8(src.wrapping_add(idx)).unwrap_or(0);
+        let _ = vm.write_u8(dest.wrapping_add(dest_len + idx), byte);
+        idx = idx.wrapping_add(1);
+        if byte == 0 {
+            return dest;
+        }
+    }
+    // ensure null terminator
+    let _ = vm.write_u8(dest.wrapping_add(dest_len + count), 0);
+    dest
+}
+
+fn strcmp_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (left, right) = vm_args!(vm, sp; u32, u32);
+    let mut idx = 0u32;
+    loop {
+        let a = vm.read_u8(left.wrapping_add(idx)).unwrap_or(0);
+        let b = vm.read_u8(right.wrapping_add(idx)).unwrap_or(0);
+        if a != b || a == 0 || b == 0 {
+            return (a as i32 - b as i32) as u32;
+        }
+        idx = idx.wrapping_add(1);
+    }
+}
+
+fn strncmp_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (left, right, count) = vm_args!(vm, sp; u32, u32, u32);
+    let mut idx = 0u32;
+    while idx < count {
+        let a = vm.read_u8(left.wrapping_add(idx)).unwrap_or(0);
+        let b = vm.read_u8(right.wrapping_add(idx)).unwrap_or(0);
+        if a != b || a == 0 || b == 0 {
+            return (a as i32 - b as i32) as u32;
+        }
+        idx = idx.wrapping_add(1);
+    }
+    0
+}
+
+fn stricmp_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (left, right) = vm_args!(vm, sp; u32, u32);
+    let mut idx = 0u32;
+    loop {
+        let a = vm
+            .read_u8(left.wrapping_add(idx))
+            .unwrap_or(0)
+            .to_ascii_lowercase();
+        let b = vm
+            .read_u8(right.wrapping_add(idx))
+            .unwrap_or(0)
+            .to_ascii_lowercase();
+        if a != b || a == 0 || b == 0 {
+            return (a as i32 - b as i32) as u32;
+        }
+        idx = idx.wrapping_add(1);
+    }
+}
+
+fn strnicmp_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (left, right, count) = vm_args!(vm, sp; u32, u32, u32);
+    let mut idx = 0u32;
+    while idx < count {
+        let a = vm
+            .read_u8(left.wrapping_add(idx))
+            .unwrap_or(0)
+            .to_ascii_lowercase();
+        let b = vm
+            .read_u8(right.wrapping_add(idx))
+            .unwrap_or(0)
+            .to_ascii_lowercase();
+        if a != b || a == 0 || b == 0 {
+            return (a as i32 - b as i32) as u32;
+        }
+        idx = idx.wrapping_add(1);
+    }
+    0
+}
+
+// Leave seldom-used string/locale functions as stubs.
 define_stub_fn!(DLL, strcpy_s_impl, 0);
-define_stub_fn!(DLL, strncpy_impl, 0);
 define_stub_fn!(DLL, strncpy_s_impl, 0);
-define_stub_fn!(DLL, strcat_impl, 0);
 define_stub_fn!(DLL, strcat_s_impl, 0);
-define_stub_fn!(DLL, strncat_impl, 0);
 define_stub_fn!(DLL, strncat_s_impl, 0);
-define_stub_fn!(DLL, strcmp_impl, 0);
-define_stub_fn!(DLL, strncmp_impl, 0);
-define_stub_fn!(DLL, stricmp_impl, 0);
-define_stub_fn!(DLL, strnicmp_impl, 0);
 define_stub_fn!(DLL, strcoll_impl, 0);
 define_stub_fn!(DLL, strcoll_l_impl, 0);
 define_stub_fn!(DLL, stricoll_impl, 0);
@@ -26,14 +198,176 @@ define_stub_fn!(DLL, strncoll_impl, 0);
 define_stub_fn!(DLL, strncoll_l_impl, 0);
 define_stub_fn!(DLL, strnicoll_impl, 0);
 define_stub_fn!(DLL, strnicoll_l_impl, 0);
-define_stub_fn!(DLL, strlen_impl, 0);
-define_stub_fn!(DLL, strnlen_impl, 0);
-define_stub_fn!(DLL, strchr_impl, 0);
-define_stub_fn!(DLL, strrchr_impl, 0);
-define_stub_fn!(DLL, strstr_impl, 0);
-define_stub_fn!(DLL, strpbrk_impl, 0);
-define_stub_fn!(DLL, strspn_impl, 0);
-define_stub_fn!(DLL, strcspn_impl, 0);
+fn strchr_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (ptr, ch) = vm_args!(vm, sp; u32, u32);
+    if ptr == 0 {
+        return 0;
+    }
+    let target = (ch & 0xFF) as u8;
+    let mut idx = 0u32;
+    loop {
+        let byte = vm.read_u8(ptr.wrapping_add(idx)).unwrap_or(0);
+        if byte == target {
+            return ptr.wrapping_add(idx);
+        }
+        if byte == 0 {
+            break;
+        }
+        idx = idx.wrapping_add(1);
+    }
+    0
+}
+
+fn strrchr_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (ptr, ch) = vm_args!(vm, sp; u32, u32);
+    if ptr == 0 {
+        return 0;
+    }
+    let target = (ch & 0xFF) as u8;
+    let mut idx = 0u32;
+    let mut last = 0u32;
+    loop {
+        let byte = vm.read_u8(ptr.wrapping_add(idx)).unwrap_or(0);
+        if byte == target {
+            last = ptr.wrapping_add(idx);
+        }
+        if byte == 0 {
+            break;
+        }
+        idx = idx.wrapping_add(1);
+    }
+    last
+}
+
+fn strstr_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (hay_ptr, needle_ptr) = vm_args!(vm, sp; u32, u32);
+    if hay_ptr == 0 {
+        return 0;
+    }
+    if needle_ptr == 0 {
+        return hay_ptr;
+    }
+    // Read needle into a buffer
+    let mut needle = Vec::new();
+    let mut nidx = 0u32;
+    loop {
+        let byte = vm.read_u8(needle_ptr.wrapping_add(nidx)).unwrap_or(0);
+        if byte == 0 {
+            break;
+        }
+        needle.push(byte);
+        nidx = nidx.wrapping_add(1);
+    }
+    if needle.is_empty() {
+        return hay_ptr;
+    }
+    let mut hidx = 0u32;
+    loop {
+        let byte = vm.read_u8(hay_ptr.wrapping_add(hidx)).unwrap_or(0);
+        if byte == 0 {
+            break;
+        }
+        if byte == needle[0] {
+            let mut matched = true;
+            for (offset, nbyte) in needle.iter().enumerate() {
+                let hbyte = vm
+                    .read_u8(hay_ptr.wrapping_add(hidx + offset as u32))
+                    .unwrap_or(0);
+                if hbyte != *nbyte {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return hay_ptr.wrapping_add(hidx);
+            }
+        }
+        hidx = hidx.wrapping_add(1);
+    }
+    0
+}
+
+fn strpbrk_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (ptr, accept_ptr) = vm_args!(vm, sp; u32, u32);
+    if ptr == 0 || accept_ptr == 0 {
+        return 0;
+    }
+    let mut table = [false; 256];
+    let mut aidx = 0u32;
+    loop {
+        let byte = vm.read_u8(accept_ptr.wrapping_add(aidx)).unwrap_or(0);
+        if byte == 0 {
+            break;
+        }
+        table[byte as usize] = true;
+        aidx = aidx.wrapping_add(1);
+    }
+    let mut idx = 0u32;
+    loop {
+        let byte = vm.read_u8(ptr.wrapping_add(idx)).unwrap_or(0);
+        if byte == 0 {
+            break;
+        }
+        if table[byte as usize] {
+            return ptr.wrapping_add(idx);
+        }
+        idx = idx.wrapping_add(1);
+    }
+    0
+}
+
+fn strspn_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (ptr, accept_ptr) = vm_args!(vm, sp; u32, u32);
+    if ptr == 0 || accept_ptr == 0 {
+        return 0;
+    }
+    let mut table = [false; 256];
+    let mut aidx = 0u32;
+    loop {
+        let byte = vm.read_u8(accept_ptr.wrapping_add(aidx)).unwrap_or(0);
+        if byte == 0 {
+            break;
+        }
+        table[byte as usize] = true;
+        aidx = aidx.wrapping_add(1);
+    }
+    let mut count = 0u32;
+    loop {
+        let byte = vm.read_u8(ptr.wrapping_add(count)).unwrap_or(0);
+        if byte == 0 || !table[byte as usize] {
+            break;
+        }
+        count = count.wrapping_add(1);
+    }
+    count
+}
+
+fn strcspn_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (ptr, reject_ptr) = vm_args!(vm, sp; u32, u32);
+    if ptr == 0 || reject_ptr == 0 {
+        return 0;
+    }
+    let mut table = [false; 256];
+    let mut ridx = 0u32;
+    loop {
+        let byte = vm.read_u8(reject_ptr.wrapping_add(ridx)).unwrap_or(0);
+        if byte == 0 {
+            break;
+        }
+        table[byte as usize] = true;
+        ridx = ridx.wrapping_add(1);
+    }
+    let mut count = 0u32;
+    loop {
+        let byte = vm.read_u8(ptr.wrapping_add(count)).unwrap_or(0);
+        if byte == 0 || table[byte as usize] {
+            break;
+        }
+        count = count.wrapping_add(1);
+    }
+    count
+}
+
 define_stub_fn!(DLL, strtok_impl, 0);
 define_stub_fn!(DLL, strtok_s_impl, 0);
 define_stub_fn!(DLL, strdup_impl, 0);
@@ -55,19 +389,174 @@ define_stub_fn!(DLL, strerror_s_impl, 0);
 define_stub_fn!(DLL, strerror_l_impl, 0);
 
 // Wide string functions
-define_stub_fn!(DLL, wcscpy_impl, 0);
+fn wcslen_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (ptr,) = vm_args!(vm, sp; u32);
+    if ptr == 0 {
+        return 0;
+    }
+    let mut len = 0u32;
+    loop {
+        let unit = vm.read_u16(ptr.wrapping_add(len * 2)).unwrap_or(0);
+        if unit == 0 {
+            break;
+        }
+        len = len.wrapping_add(1);
+    }
+    len
+}
+
+fn wcsnlen_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (ptr, max_len) = vm_args!(vm, sp; u32, u32);
+    if ptr == 0 || max_len == 0 {
+        return 0;
+    }
+    let mut len = 0u32;
+    while len < max_len {
+        let unit = vm.read_u16(ptr.wrapping_add(len * 2)).unwrap_or(0);
+        if unit == 0 {
+            break;
+        }
+        len = len.wrapping_add(1);
+    }
+    len
+}
+
+fn wcscpy_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (dest, src) = vm_args!(vm, sp; u32, u32);
+    if dest == 0 || src == 0 {
+        return dest;
+    }
+    let mut idx = 0u32;
+    loop {
+        let unit = vm.read_u16(src.wrapping_add(idx * 2)).unwrap_or(0);
+        let _ = vm.write_u16(dest.wrapping_add(idx * 2), unit);
+        idx = idx.wrapping_add(1);
+        if unit == 0 {
+            break;
+        }
+    }
+    dest
+}
+
+fn wcsncpy_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (dest, src, count) = vm_args!(vm, sp; u32, u32, u32);
+    if dest == 0 || src == 0 || count == 0 {
+        return dest;
+    }
+    let mut idx = 0u32;
+    while idx < count {
+        let unit = vm.read_u16(src.wrapping_add(idx * 2)).unwrap_or(0);
+        let _ = vm.write_u16(dest.wrapping_add(idx * 2), unit);
+        idx = idx.wrapping_add(1);
+        if unit == 0 {
+            // pad remaining with zeros
+            while idx < count {
+                let _ = vm.write_u16(dest.wrapping_add(idx * 2), 0);
+                idx = idx.wrapping_add(1);
+            }
+            break;
+        }
+    }
+    dest
+}
+
+fn wcscat_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (dest, src) = vm_args!(vm, sp; u32, u32);
+    if dest == 0 || src == 0 {
+        return dest;
+    }
+    let dest_len = wcslen_impl(vm, sp);
+    let mut idx = 0u32;
+    loop {
+        let unit = vm.read_u16(src.wrapping_add(idx * 2)).unwrap_or(0);
+        let _ = vm.write_u16(dest.wrapping_add((dest_len + idx) * 2), unit);
+        idx = idx.wrapping_add(1);
+        if unit == 0 {
+            break;
+        }
+    }
+    dest
+}
+
+fn wcsncmp_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (left, right, count) = vm_args!(vm, sp; u32, u32, u32);
+    let mut idx = 0u32;
+    while idx < count {
+        let a = vm.read_u16(left.wrapping_add(idx * 2)).unwrap_or(0);
+        let b = vm.read_u16(right.wrapping_add(idx * 2)).unwrap_or(0);
+        if a != b || a == 0 || b == 0 {
+            return (a as i32 - b as i32) as u32;
+        }
+        idx = idx.wrapping_add(1);
+    }
+    0
+}
+
+fn wcscmp_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (left, right) = vm_args!(vm, sp; u32, u32);
+    let mut idx = 0u32;
+    loop {
+        let a = vm.read_u16(left.wrapping_add(idx * 2)).unwrap_or(0);
+        let b = vm.read_u16(right.wrapping_add(idx * 2)).unwrap_or(0);
+        if a != b || a == 0 || b == 0 {
+            return (a as i32 - b as i32) as u32;
+        }
+        idx = idx.wrapping_add(1);
+    }
+}
+
+fn wcsicmp_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (left, right) = vm_args!(vm, sp; u32, u32);
+    let mut idx = 0u32;
+    loop {
+        let a = to_lower_u16(vm.read_u16(left.wrapping_add(idx * 2)).unwrap_or(0));
+        let b = to_lower_u16(vm.read_u16(right.wrapping_add(idx * 2)).unwrap_or(0));
+        if a != b || a == 0 || b == 0 {
+            return (a as i32 - b as i32) as u32;
+        }
+        idx = idx.wrapping_add(1);
+    }
+}
+
+fn wcsnicmp_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (left, right, count) = vm_args!(vm, sp; u32, u32, u32);
+    let mut idx = 0u32;
+    while idx < count {
+        let a = to_lower_u16(vm.read_u16(left.wrapping_add(idx * 2)).unwrap_or(0));
+        let b = to_lower_u16(vm.read_u16(right.wrapping_add(idx * 2)).unwrap_or(0));
+        if a != b || a == 0 || b == 0 {
+            return (a as i32 - b as i32) as u32;
+        }
+        idx = idx.wrapping_add(1);
+    }
+    0
+}
+
+// Leave seldom-used wide variants as stubs.
 define_stub_fn!(DLL, wcscpy_s_impl, 0);
-define_stub_fn!(DLL, wcsncpy_impl, 0);
 define_stub_fn!(DLL, wcsncpy_s_impl, 0);
-define_stub_fn!(DLL, wcscat_impl, 0);
 define_stub_fn!(DLL, wcscat_s_impl, 0);
-define_stub_fn!(DLL, wcsncat_impl, 0);
+fn wcsncat_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (dest, src, count) = vm_args!(vm, sp; u32, u32, u32);
+    if dest == 0 || src == 0 || count == 0 {
+        return dest;
+    }
+    let dest_len = wcslen_impl(vm, sp);
+    let mut idx = 0u32;
+    while idx < count {
+        let unit = vm.read_u16(src.wrapping_add(idx * 2)).unwrap_or(0);
+        let _ = vm.write_u16(dest.wrapping_add((dest_len + idx) * 2), unit);
+        idx = idx.wrapping_add(1);
+        if unit == 0 {
+            return dest;
+        }
+    }
+    let _ = vm.write_u16(dest.wrapping_add((dest_len + count) * 2), 0);
+    dest
+}
+
 define_stub_fn!(DLL, wcsncat_s_impl, 0);
-define_stub_fn!(DLL, wcscmp_impl, 0);
-define_stub_fn!(DLL, wcsncmp_impl, 0);
-define_stub_fn!(DLL, wcsicmp_impl, 0);
 define_stub_fn!(DLL, wcsicmp_l_impl, 0);
-define_stub_fn!(DLL, wcsnicmp_impl, 0);
 define_stub_fn!(DLL, wcsnicmp_l_impl, 0);
 define_stub_fn!(DLL, wcscoll_impl, 0);
 define_stub_fn!(DLL, wcscoll_l_impl, 0);
@@ -77,14 +566,176 @@ define_stub_fn!(DLL, wcsncoll_impl, 0);
 define_stub_fn!(DLL, wcsncoll_l_impl, 0);
 define_stub_fn!(DLL, wcsnicoll_impl, 0);
 define_stub_fn!(DLL, wcsnicoll_l_impl, 0);
-define_stub_fn!(DLL, wcslen_impl, 0);
-define_stub_fn!(DLL, wcsnlen_impl, 0);
-define_stub_fn!(DLL, wcschr_impl, 0);
-define_stub_fn!(DLL, wcsrchr_impl, 0);
-define_stub_fn!(DLL, wcsstr_impl, 0);
-define_stub_fn!(DLL, wcspbrk_impl, 0);
-define_stub_fn!(DLL, wcsspn_impl, 0);
-define_stub_fn!(DLL, wcscspn_impl, 0);
+
+fn wcschr_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (ptr, ch) = vm_args!(vm, sp; u32, u32);
+    if ptr == 0 {
+        return 0;
+    }
+    let target = (ch & 0xFFFF) as u16;
+    let mut idx = 0u32;
+    loop {
+        let unit = vm.read_u16(ptr.wrapping_add(idx * 2)).unwrap_or(0);
+        if unit == target {
+            return ptr.wrapping_add(idx * 2);
+        }
+        if unit == 0 {
+            break;
+        }
+        idx = idx.wrapping_add(1);
+    }
+    0
+}
+
+fn wcsrchr_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (ptr, ch) = vm_args!(vm, sp; u32, u32);
+    if ptr == 0 {
+        return 0;
+    }
+    let target = (ch & 0xFFFF) as u16;
+    let mut idx = 0u32;
+    let mut last = 0u32;
+    loop {
+        let unit = vm.read_u16(ptr.wrapping_add(idx * 2)).unwrap_or(0);
+        if unit == target {
+            last = ptr.wrapping_add(idx * 2);
+        }
+        if unit == 0 {
+            break;
+        }
+        idx = idx.wrapping_add(1);
+    }
+    last
+}
+
+fn wcsstr_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (hay_ptr, needle_ptr) = vm_args!(vm, sp; u32, u32);
+    if hay_ptr == 0 {
+        return 0;
+    }
+    if needle_ptr == 0 {
+        return hay_ptr;
+    }
+    let mut needle = Vec::new();
+    let mut nidx = 0u32;
+    loop {
+        let unit = vm.read_u16(needle_ptr.wrapping_add(nidx * 2)).unwrap_or(0);
+        if unit == 0 {
+            break;
+        }
+        needle.push(unit);
+        nidx = nidx.wrapping_add(1);
+    }
+    if needle.is_empty() {
+        return hay_ptr;
+    }
+    let mut hidx = 0u32;
+    loop {
+        let unit = vm.read_u16(hay_ptr.wrapping_add(hidx * 2)).unwrap_or(0);
+        if unit == 0 {
+            break;
+        }
+        if unit == needle[0] {
+            let mut matched = true;
+            for (offset, nunit) in needle.iter().enumerate() {
+                let hunit = vm
+                    .read_u16(hay_ptr.wrapping_add((hidx + offset as u32) * 2))
+                    .unwrap_or(0);
+                if hunit != *nunit {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return hay_ptr.wrapping_add(hidx * 2);
+            }
+        }
+        hidx = hidx.wrapping_add(1);
+    }
+    0
+}
+
+fn wcspbrk_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (ptr, accept_ptr) = vm_args!(vm, sp; u32, u32);
+    if ptr == 0 || accept_ptr == 0 {
+        return 0;
+    }
+    let mut accept = Vec::new();
+    let mut aidx = 0u32;
+    loop {
+        let unit = vm.read_u16(accept_ptr.wrapping_add(aidx * 2)).unwrap_or(0);
+        if unit == 0 {
+            break;
+        }
+        accept.push(unit);
+        aidx = aidx.wrapping_add(1);
+    }
+    let mut idx = 0u32;
+    loop {
+        let unit = vm.read_u16(ptr.wrapping_add(idx * 2)).unwrap_or(0);
+        if unit == 0 {
+            break;
+        }
+        if accept.contains(&unit) {
+            return ptr.wrapping_add(idx * 2);
+        }
+        idx = idx.wrapping_add(1);
+    }
+    0
+}
+
+fn wcsspn_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (ptr, accept_ptr) = vm_args!(vm, sp; u32, u32);
+    if ptr == 0 || accept_ptr == 0 {
+        return 0;
+    }
+    let mut accept = Vec::new();
+    let mut aidx = 0u32;
+    loop {
+        let unit = vm.read_u16(accept_ptr.wrapping_add(aidx * 2)).unwrap_or(0);
+        if unit == 0 {
+            break;
+        }
+        accept.push(unit);
+        aidx = aidx.wrapping_add(1);
+    }
+    let mut count = 0u32;
+    loop {
+        let unit = vm.read_u16(ptr.wrapping_add(count * 2)).unwrap_or(0);
+        if unit == 0 || !accept.contains(&unit) {
+            break;
+        }
+        count = count.wrapping_add(1);
+    }
+    count
+}
+
+fn wcscspn_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (ptr, reject_ptr) = vm_args!(vm, sp; u32, u32);
+    if ptr == 0 || reject_ptr == 0 {
+        return 0;
+    }
+    let mut reject = Vec::new();
+    let mut ridx = 0u32;
+    loop {
+        let unit = vm.read_u16(reject_ptr.wrapping_add(ridx * 2)).unwrap_or(0);
+        if unit == 0 {
+            break;
+        }
+        reject.push(unit);
+        ridx = ridx.wrapping_add(1);
+    }
+    let mut count = 0u32;
+    loop {
+        let unit = vm.read_u16(ptr.wrapping_add(count * 2)).unwrap_or(0);
+        if unit == 0 || reject.contains(&unit) {
+            break;
+        }
+        count = count.wrapping_add(1);
+    }
+    count
+}
+
 define_stub_fn!(DLL, wcstok_impl, 0);
 define_stub_fn!(DLL, wcstok_s_impl, 0);
 define_stub_fn!(DLL, wcsdup_impl, 0);
@@ -104,17 +755,206 @@ define_stub_fn!(DLL, wcsxfrm_l_impl, 0);
 define_stub_fn!(DLL, wcserror_impl, 0);
 define_stub_fn!(DLL, wcserror_s_impl, 0);
 
+fn to_lower_u16(value: u16) -> u16 {
+    if (b'A'..=b'Z').contains(&(value as u8)) {
+        (value as u8 + 32) as u16
+    } else {
+        value
+    }
+}
+
 // Memory functions
-define_stub_fn!(DLL, memcpy_impl, 0);
-define_stub_fn!(DLL, memcpy_s_impl, 0);
-define_stub_fn!(DLL, memmove_impl, 0);
-define_stub_fn!(DLL, memmove_s_impl, 0);
-define_stub_fn!(DLL, memset_impl, 0);
-define_stub_fn!(DLL, memcmp_impl, 0);
-define_stub_fn!(DLL, memchr_impl, 0);
-define_stub_fn!(DLL, memccpy_impl, 0);
-define_stub_fn!(DLL, memicmp_impl, 0);
-define_stub_fn!(DLL, memicmp_l_impl, 0);
+fn memcpy_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (dest, src, count) = vm_args!(vm, sp; u32, u32, usize);
+    if dest == 0 || src == 0 || count == 0 {
+        return dest;
+    }
+    let trace_mem = std::env::var("PE_VM_TRACE_MEM").is_ok();
+    let mut buf = Vec::with_capacity(count);
+    for i in 0..count {
+        buf.push(vm.read_u8(src.wrapping_add(i as u32)).unwrap_or(0));
+    }
+    if trace_mem {
+        let preview = buf
+            .iter()
+            .take(32)
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!(
+            "[pe_vm] memcpy dest=0x{dest:08X} src=0x{src:08X} count={count} preview={preview}"
+        );
+    }
+    let _ = vm.write_bytes(dest, &buf);
+    dest
+}
+
+fn memcpy_s_impl(vm: &mut Vm, sp: u32) -> u32 {
+    // dest, dest_size, src, count
+    let (dest, dest_size, src, count) = vm_args!(vm, sp; u32, usize, u32, usize);
+    if dest == 0 || src == 0 || count == 0 || dest_size == 0 {
+        return dest;
+    }
+    let to_copy = count.min(dest_size);
+    let trace_mem = std::env::var("PE_VM_TRACE_MEM").is_ok();
+    let mut buf = Vec::with_capacity(to_copy);
+    for i in 0..to_copy {
+        buf.push(vm.read_u8(src.wrapping_add(i as u32)).unwrap_or(0));
+    }
+    if trace_mem {
+        let preview = buf
+            .iter()
+            .take(32)
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!(
+            "[pe_vm] memcpy_s dest=0x{dest:08X} src=0x{src:08X} count={to_copy} preview={preview}"
+        );
+    }
+    let _ = vm.write_bytes(dest, &buf);
+    dest
+}
+
+fn memmove_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (dest, src, count) = vm_args!(vm, sp; u32, u32, usize);
+    if dest == 0 || src == 0 || count == 0 {
+        return dest;
+    }
+    let trace_mem = std::env::var("PE_VM_TRACE_MEM").is_ok();
+    // Use a temporary buffer to handle overlap correctly.
+    let mut buf = Vec::with_capacity(count);
+    for i in 0..count {
+        buf.push(vm.read_u8(src.wrapping_add(i as u32)).unwrap_or(0));
+    }
+    if trace_mem {
+        let preview = buf
+            .iter()
+            .take(32)
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!(
+            "[pe_vm] memmove dest=0x{dest:08X} src=0x{src:08X} count={count} preview={preview}"
+        );
+    }
+    let _ = vm.write_bytes(dest, &buf);
+    dest
+}
+
+fn memmove_s_impl(vm: &mut Vm, sp: u32) -> u32 {
+    // dest, dest_size, src, count
+    let (dest, dest_size, src, count) = vm_args!(vm, sp; u32, usize, u32, usize);
+    if dest == 0 || src == 0 || count == 0 || dest_size == 0 {
+        return dest;
+    }
+    let to_copy = count.min(dest_size);
+    let trace_mem = std::env::var("PE_VM_TRACE_MEM").is_ok();
+    let mut buf = Vec::with_capacity(to_copy);
+    for i in 0..to_copy {
+        buf.push(vm.read_u8(src.wrapping_add(i as u32)).unwrap_or(0));
+    }
+    if trace_mem {
+        let preview = buf
+            .iter()
+            .take(32)
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!(
+            "[pe_vm] memmove_s dest=0x{dest:08X} src=0x{src:08X} count={to_copy} preview={preview}"
+        );
+    }
+    let _ = vm.write_bytes(dest, &buf);
+    dest
+}
+
+fn memset_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (dest, value, count) = vm_args!(vm, sp; u32, u32, usize);
+    if dest == 0 || count == 0 {
+        return dest;
+    }
+    let byte = (value & 0xFF) as u8;
+    let buf = vec![byte; count];
+    if std::env::var("PE_VM_TRACE_MEM").is_ok() {
+        eprintln!("[pe_vm] memset dest=0x{dest:08X} value=0x{byte:02X} count={count}");
+    }
+    let _ = vm.write_bytes(dest, &buf);
+    dest
+}
+
+fn memcmp_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (left, right, count) = vm_args!(vm, sp; u32, u32, usize);
+    if count == 0 {
+        return 0;
+    }
+    for i in 0..count {
+        let a = vm.read_u8(left.wrapping_add(i as u32)).unwrap_or(0);
+        let b = vm.read_u8(right.wrapping_add(i as u32)).unwrap_or(0);
+        if a != b {
+            return (a as i32 - b as i32) as u32;
+        }
+    }
+    0
+}
+
+fn memchr_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (ptr, value, count) = vm_args!(vm, sp; u32, u32, usize);
+    let target = (value & 0xFF) as u8;
+    if ptr == 0 {
+        return 0;
+    }
+    for i in 0..count {
+        if vm.read_u8(ptr.wrapping_add(i as u32)).unwrap_or(0) == target {
+            return ptr.wrapping_add(i as u32);
+        }
+    }
+    0
+}
+
+fn memccpy_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (dest, src, value, count) = vm_args!(vm, sp; u32, u32, u32, usize);
+    if dest == 0 || src == 0 || count == 0 {
+        return 0;
+    }
+    let target = (value & 0xFF) as u8;
+    let mut out_next = 0;
+    for i in 0..count {
+        let byte = vm.read_u8(src.wrapping_add(i as u32)).unwrap_or(0);
+        let _ = vm.write_u8(dest.wrapping_add(i as u32), byte);
+        if byte == target {
+            out_next = dest.wrapping_add(i as u32 + 1);
+            break;
+        }
+    }
+    out_next
+}
+
+fn memicmp_impl(vm: &mut Vm, sp: u32) -> u32 {
+    let (left, right, count) = vm_args!(vm, sp; u32, u32, usize);
+    if count == 0 {
+        return 0;
+    }
+    for i in 0..count {
+        let a = vm
+            .read_u8(left.wrapping_add(i as u32))
+            .unwrap_or(0)
+            .to_ascii_lowercase();
+        let b = vm
+            .read_u8(right.wrapping_add(i as u32))
+            .unwrap_or(0)
+            .to_ascii_lowercase();
+        if a != b {
+            return (a as i32 - b as i32) as u32;
+        }
+    }
+    0
+}
+
+fn memicmp_l_impl(vm: &mut Vm, sp: u32) -> u32 {
+    // Locale is ignored; behave like memicmp.
+    memicmp_impl(vm, sp)
+}
 
 // Wide memory functions
 define_stub_fn!(DLL, wmemcpy_s_impl, 0);

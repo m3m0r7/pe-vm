@@ -141,11 +141,7 @@ pub(crate) fn outsd(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), 
     let count = if prefixes.rep { vm.reg32(REG_ECX) } else { 1 };
     let esi = vm.reg32(REG_ESI);
     let delta = count.wrapping_mul(size);
-    let delta = if vm.df() {
-        delta.wrapping_neg()
-    } else {
-        delta
-    };
+    let delta = if vm.df() { delta.wrapping_neg() } else { delta };
     // Just advance ESI by count * size bytes (we don't actually output anything)
     vm.set_reg32(REG_ESI, esi.wrapping_add(delta));
     if prefixes.rep {
