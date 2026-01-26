@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use crate::architecture::intel::x86::X86Executor;
@@ -34,6 +34,7 @@ impl Vm {
             heap_end: 0,
             heap_cursor: 0,
             heap_allocs: HashMap::new(),
+            heap_free: BTreeMap::new(),
             fs_base: 0,
             gs_base: 0,
             env: BTreeMap::new(),
@@ -56,6 +57,9 @@ impl Vm {
             find_next_handle: 0x4000_0000,
             event_handles: HashMap::new(),
             event_next_handle: 0x5000_0000,
+            threadpool_timers: HashMap::new(),
+            threadpool_waits: HashMap::new(),
+            threadpool_next_handle: 0x8000_0000,
             tls_values: HashMap::new(),
             tls_next_index: 1,
             unhandled_exception_filter: 0,
@@ -72,6 +76,7 @@ impl Vm {
             atl_string_mgr: None,
             pending_threads: Vec::new(),
             next_thread_handle: 0x6000_0000,
+            thread_messages: VecDeque::new(),
             stdout: Arc::new(Mutex::new(Vec::new())),
             executor: X86Executor::new(),
             fpu: FpuState::default(),
@@ -82,6 +87,12 @@ impl Vm {
         // Register default Windows stubs up front for import resolution.
         if matches!(vm.config.os_value(), Os::Windows) {
             windows::register_default(&mut vm);
+            let windows_dir = vm.default_windows_dir();
+            let temp_dir = vm.default_temp_dir();
+            vm.set_env_entry("windir".to_string(), Some(windows_dir.clone()));
+            vm.set_env_entry("SystemRoot".to_string(), Some(windows_dir));
+            vm.set_env_entry("TEMP".to_string(), Some(temp_dir.clone()));
+            vm.set_env_entry("TMP".to_string(), Some(temp_dir));
         }
         Ok(vm)
     }
@@ -124,7 +135,7 @@ impl Vm {
         addr >= self.base && addr.wrapping_sub(self.base) < self.memory.len() as u32
     }
 
-    pub(crate) fn set_image_path(&mut self, path: impl Into<String>) {
+    pub fn set_image_path(&mut self, path: impl Into<String>) {
         let path = path.into();
         let host_path = self.map_path(&path);
         self.image_path = Some(path.clone());

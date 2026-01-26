@@ -143,7 +143,9 @@ define_stub_fn!(DLL, lrotr, 0);
 define_stub_fn!(DLL, swab_impl, 0);
 define_stub_fn!(DLL, assert_impl, 0);
 define_stub_fn!(DLL, wassert_impl, 0);
-define_stub_fn!(DLL, amsg_exit, 0);
+fn amsg_exit(_vm: &mut Vm, _sp: u32) -> u32 {
+    0
+}
 define_stub_fn!(DLL, invalid_parameter, 0);
 define_stub_fn!(DLL, invalid_parameter_noinfo, 0);
 define_stub_fn!(DLL, invalid_parameter_noinfo_noreturn, 0);

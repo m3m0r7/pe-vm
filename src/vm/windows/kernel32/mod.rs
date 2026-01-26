@@ -23,6 +23,7 @@ mod tls;
 use crate::vm::Vm;
 
 pub(crate) use thread::create_thread;
+pub(crate) use dynamic::advance_tick_count;
 
 pub fn register(vm: &mut Vm) {
     console::register(vm);

@@ -2,9 +2,7 @@
 
 use crate::vm::windows::kernel32::DLL_NAME;
 use crate::vm::{Value, Vm};
-use crate::vm_args;
 
-use crate::define_stub_fn;
 
 define_stub_fn!(DLL_NAME, rtl_unwind, 0);
 define_stub_fn!(DLL_NAME, add_vectored_exception_handler, 1);

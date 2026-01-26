@@ -46,6 +46,31 @@ impl Vm {
             format!("{host_prefix}{remainder}")
         }
     }
+
+    pub(crate) fn default_guest_root(&self) -> String {
+        if !matches!(self.config.os_value(), Os::Windows) {
+            return "/".to_string();
+        }
+        if let Some(root) = drive_root_from_paths(self.config.paths_ref()) {
+            return root;
+        }
+        if let Some(path) = self.image_path() {
+            if let Some(root) = drive_root_from_path(path) {
+                return root;
+            }
+        }
+        "C:\\".to_string()
+    }
+
+    pub(crate) fn default_windows_dir(&self) -> String {
+        let root = self.default_guest_root();
+        format!("{root}Windows")
+    }
+
+    pub(crate) fn default_temp_dir(&self) -> String {
+        let windows = self.default_windows_dir();
+        format!("{windows}\\Temp")
+    }
 }
 
 fn normalize_path(path: &str, windows: bool) -> String {
@@ -75,4 +100,39 @@ fn path_starts_with(path: &str, prefix: &str, windows: bool) -> bool {
     } else {
         path.starts_with(prefix)
     }
+}
+
+fn drive_root_from_paths(paths: &PathMapping) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for guest_prefix in paths.keys() {
+        let normalized = normalize_path(guest_prefix, true);
+        let Some(root) = drive_root_from_normalized(&normalized) else {
+            continue;
+        };
+        let candidate_len = normalized.len();
+        let better = match &best {
+            None => true,
+            Some((best_len, best_root)) => {
+                candidate_len < *best_len
+                    || (candidate_len == *best_len && root < *best_root)
+            }
+        };
+        if better {
+            best = Some((candidate_len, root));
+        }
+    }
+    best.map(|(_, root)| root)
+}
+
+fn drive_root_from_path(path: &str) -> Option<String> {
+    drive_root_from_normalized(&normalize_path(path, true))
+}
+
+fn drive_root_from_normalized(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    if bytes.len() < 2 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let drive = (bytes[0] as char).to_ascii_uppercase();
+    Some(format!("{drive}:\\"))
 }

@@ -1,7 +1,6 @@
 //! Conversion helpers used by automation calls.
 
 use crate::vm::Vm;
-use crate::vm_args;
 
 use super::bstr::{alloc_bstr, read_bstr};
 use super::constants::{DISP_E_TYPEMISMATCH, E_INVALIDARG, S_OK};
@@ -40,7 +39,6 @@ pub(super) fn var_bstr_cat(vm: &mut Vm, stack_ptr: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::vm::{Architecture, VmConfig};
-    use crate::vm_set_args;
 
     fn create_test_vm() -> Vm {
         let mut vm = Vm::new(VmConfig::new().architecture(Architecture::X86)).expect("vm");

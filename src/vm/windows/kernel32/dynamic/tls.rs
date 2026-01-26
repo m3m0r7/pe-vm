@@ -1,5 +1,4 @@
 use crate::vm::Vm;
-use crate::vm_args;
 
 pub(super) fn register(vm: &mut Vm) {
     vm.register_import_any_stdcall("FlsAlloc", crate::vm::stdcall_args(1), fls_alloc);

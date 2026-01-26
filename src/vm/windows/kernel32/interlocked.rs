@@ -2,7 +2,6 @@
 
 use crate::vm::windows::kernel32::DLL_NAME;
 use crate::vm::Vm;
-use crate::vm_args;
 
 pub fn register(vm: &mut Vm) {
     vm.register_import_stdcall(
@@ -22,6 +21,12 @@ pub fn register(vm: &mut Vm) {
         "InterlockedDecrement",
         crate::vm::stdcall_args(1),
         interlocked_decrement,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "InterlockedCompareExchange",
+        crate::vm::stdcall_args(3),
+        interlocked_compare_exchange,
     );
     vm.register_import_stdcall(
         DLL_NAME,
@@ -71,6 +76,18 @@ fn interlocked_decrement(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let value = vm.read_u32(addr).unwrap_or(0).wrapping_sub(1);
     let _ = vm.write_u32(addr, value);
     value
+}
+
+fn interlocked_compare_exchange(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (addr, exchange, comparand) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    if addr == 0 {
+        return 0;
+    }
+    let current = vm.read_u32(addr).unwrap_or(0);
+    if current == comparand {
+        let _ = vm.write_u32(addr, exchange);
+    }
+    current
 }
 
 fn interlocked_push_entry_slist(vm: &mut Vm, stack_ptr: u32) -> u32 {

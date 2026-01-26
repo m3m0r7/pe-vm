@@ -1,7 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::vm::Vm;
-use crate::vm_args;
 
 pub(super) fn register(vm: &mut Vm) {
     vm.register_import_any_stdcall(
@@ -25,6 +24,11 @@ pub(super) fn register(vm: &mut Vm) {
         get_locale_info_a,
     );
     vm.register_import_any_stdcall(
+        "GetLocaleInfoW",
+        crate::vm::stdcall_args(4),
+        get_locale_info_w,
+    );
+    vm.register_import_any_stdcall(
         "GetLocaleInfoEx",
         crate::vm::stdcall_args(4),
         get_locale_info_ex,
@@ -40,9 +44,24 @@ pub(super) fn register(vm: &mut Vm) {
         get_user_default_locale_name,
     );
     vm.register_import_any_stdcall(
+        "GetUserDefaultLCID",
+        crate::vm::stdcall_args(0),
+        get_user_default_lcid,
+    );
+    vm.register_import_any_stdcall(
+        "EnumSystemLocalesW",
+        crate::vm::stdcall_args(2),
+        enum_system_locales_w,
+    );
+    vm.register_import_any_stdcall(
         "IsValidLocaleName",
         crate::vm::stdcall_args(1),
         is_valid_locale_name,
+    );
+    vm.register_import_any_stdcall(
+        "IsValidLocale",
+        crate::vm::stdcall_args(2),
+        is_valid_locale,
     );
     vm.register_import_any_stdcall(
         "LCMapStringEx",
@@ -112,6 +131,20 @@ fn get_locale_info_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     required as u32
 }
 
+fn get_locale_info_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_locale, lc_type, out_ptr, out_len) = vm_args!(vm, stack_ptr; u32, u32, u32, usize);
+    let value = locale_info_value(lc_type);
+    let required = value.encode_utf16().count() + 1;
+    if out_ptr == 0 || out_len == 0 {
+        return required as u32;
+    }
+    if out_len < required {
+        vm.set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    write_utf16(vm, out_ptr, out_len, value)
+}
+
 fn get_locale_info_ex(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (_locale_ptr, _lc_type, out_ptr, out_len) = vm_args!(vm, stack_ptr; u32, u32, u32, usize);
     let value = locale_info_value(_lc_type);
@@ -160,7 +193,19 @@ fn get_user_default_locale_name(vm: &mut Vm, stack_ptr: u32) -> u32 {
     write_utf16(vm, out_ptr, out_len, locale)
 }
 
+fn get_user_default_lcid(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0x0411
+}
+
+fn enum_system_locales_w(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    1
+}
+
 fn is_valid_locale_name(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    1
+}
+
+fn is_valid_locale(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     1
 }
 

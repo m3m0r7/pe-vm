@@ -94,7 +94,7 @@ impl Vm {
                 }
             })
             .or_else(|| self.image_path().and_then(module_dir))
-            .unwrap_or_else(|| "C:\\pe_vm".to_string());
+            .unwrap_or_else(|| self.default_module_dir());
         let mut combined = base_dir;
         if !combined.ends_with(['\\', '/']) {
             combined.push('\\');
@@ -103,7 +103,21 @@ impl Vm {
         combined
     }
 
-    pub(crate) fn load_library(&mut self, name: &str) -> Result<u32, VmError> {
+    pub(crate) fn default_module_dir(&self) -> String {
+        let root = self.default_guest_root();
+        format!("{root}pe_vm")
+    }
+
+    pub(crate) fn default_module_path(&self) -> String {
+        let mut dir = self.default_module_dir();
+        if !dir.ends_with(['\\', '/']) {
+            dir.push('\\');
+        }
+        dir.push_str("module.dll");
+        dir
+    }
+
+    pub fn load_library(&mut self, name: &str) -> Result<u32, VmError> {
         if name.trim().is_empty() {
             return Err(VmError::InvalidConfig("library name is empty"));
         }

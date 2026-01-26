@@ -2,7 +2,6 @@
 
 use crate::vm::windows::ntdll::DLL_NAME;
 use crate::vm::Vm;
-use crate::vm_args;
 
 pub fn register(vm: &mut Vm) {
     vm.register_import_stdcall(
@@ -26,7 +25,6 @@ fn rtl_initialize_slist_head(vm: &mut Vm, stack_ptr: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::vm::{Architecture, VmConfig};
-    use crate::vm_set_args;
 
     fn create_test_vm() -> Vm {
         let mut vm = Vm::new(VmConfig::new().architecture(Architecture::X86)).expect("vm");

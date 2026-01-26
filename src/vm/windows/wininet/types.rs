@@ -6,6 +6,7 @@ use std::collections::HashMap;
 pub(super) struct WinInetStore {
     pub(super) next_handle: u32,
     pub(super) handles: HashMap<u32, InternetHandle>,
+    pub(super) cookies: HashMap<String, HashMap<String, String>>,
 }
 
 #[derive(Clone)]
@@ -36,6 +37,7 @@ pub(crate) struct Response {
     pub(crate) status: u16,
     pub(crate) body: Vec<u8>,
     pub(crate) raw_headers: String,
+    pub(crate) headers: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -99,6 +101,7 @@ mod tests {
             status: 200,
             body: vec![1, 2, 3],
             raw_headers: "Content-Type: text/html".to_string(),
+            headers: Vec::new(),
         };
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, vec![1, 2, 3]);

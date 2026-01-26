@@ -1,7 +1,6 @@
 //! Socket-related Winsock stubs.
 
 use crate::vm::Vm;
-use crate::vm_args;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{
     Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
@@ -9,20 +8,20 @@ use std::net::{
 use std::time::Duration;
 
 use super::constants::{
-    AF_INET, INVALID_SOCKET, SOCKET_ERROR, SOCK_DGRAM, SOCK_STREAM, WSADATA_SIZE, WSADATA_VERSION,
-    WSAEINVAL, WSAENOTSOCK, WSAEWOULDBLOCK,
+    AF_INET, FD_ACCEPT, FD_CLOSE, FD_CONNECT, FD_READ, FD_WRITE, INVALID_SOCKET, SOCKET_ERROR,
+    SOCK_DGRAM, SOCK_STREAM, WSADATA_SIZE, WSADATA_VERSION, WSAEINVAL, WSAENOTSOCK, WSAEWOULDBLOCK,
 };
 use super::store::{
-    alloc_socket, close_socket, register_socket, set_last_error, socket_state, with_socket_mut,
-    SocketState,
+    alloc_socket, close_socket, push_socket_events, register_socket, set_last_error, socket_state,
+    with_socket_mut, SocketState,
 };
 use super::trace::{log_connect, log_send, trace_net};
 use super::util::{parse_ipv4, read_fd_count, read_sockaddr_in, write_sockaddr_in};
 
-fn network_fallback_host(vm: &Vm) -> Option<&str> {
+fn network_redirect_host(vm: &Vm) -> Option<&str> {
     vm.config()
         .sandbox_config()
-        .and_then(|sandbox| sandbox.network_fallback_host())
+        .and_then(|sandbox| sandbox.network_redirect_host())
 }
 
 pub(super) fn bind(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -75,12 +74,25 @@ pub(super) fn bind(vm: &mut Vm, stack_ptr: u32) -> u32 {
     }
 }
 
+fn signal_socket_event(vm: &mut Vm, handle: u32, events: u32) {
+    let Some(event_handle) = push_socket_events(handle, events) else {
+        return;
+    };
+    if let Some(event) = vm.event_handles.get_mut(&event_handle) {
+        event.signaled = true;
+    }
+    trace_net(&format!(
+        "WSA signal event socket=0x{handle:08X} event=0x{event_handle:08X} mask=0x{events:08X}"
+    ));
+}
+
 pub(super) fn closesocket(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (handle,) = vm_args!(vm, stack_ptr; u32);
     if handle == 0 {
         set_last_error(WSAENOTSOCK);
         return SOCKET_ERROR;
     }
+    signal_socket_event(vm, handle, FD_CLOSE);
     if close_socket(handle) {
         set_last_error(0);
         0
@@ -100,8 +112,8 @@ pub(super) fn connect(vm: &mut Vm, stack_ptr: u32) -> u32 {
         trace_net(&format!(
             "WSA connect sockaddr host={host} port={port} addr_ptr=0x{addr_ptr:08X}"
         ));
-        // Use sandbox fallback host if configured
-        let target_host = network_fallback_host(vm)
+        // Use sandbox redirect host if configured
+        let target_host = network_redirect_host(vm)
             .map(|s| s.to_string())
             .unwrap_or(host);
         if let Ok(ip) = target_host.parse::<Ipv4Addr>() {
@@ -132,6 +144,7 @@ pub(super) fn connect(vm: &mut Vm, stack_ptr: u32) -> u32 {
             };
             if result {
                 set_last_error(0);
+                signal_socket_event(vm, handle, FD_CONNECT | FD_WRITE);
                 return 0;
             }
         }
@@ -170,6 +183,7 @@ pub(super) fn accept(vm: &mut Vm, stack_ptr: u32) -> u32 {
                 }
             }
             set_last_error(0);
+            signal_socket_event(vm, handle, FD_ACCEPT);
             new_handle
         }
         Err(err) => {
@@ -283,6 +297,11 @@ pub(super) fn recv(vm: &mut Vm, stack_ptr: u32) -> u32 {
                     let _ = vm.write_u8(buf_ptr.wrapping_add(offset as u32), *byte);
                 }
             }
+            if received == 0 {
+                signal_socket_event(vm, handle, FD_CLOSE);
+            } else {
+                signal_socket_event(vm, handle, FD_READ);
+            }
             set_last_error(0);
             received as u32
         }
@@ -345,6 +364,7 @@ pub(super) fn send(vm: &mut Vm, stack_ptr: u32) -> u32 {
         Ok(count) => {
             log_send(&bytes);
             set_last_error(0);
+            signal_socket_event(vm, handle, FD_WRITE);
             count as u32
         }
         Err(_) => {
@@ -439,7 +459,7 @@ pub(super) fn ioctlsocket(vm: &mut Vm, stack_ptr: u32) -> u32 {
             let result = match state {
                 SocketState::Udp(socket) => socket.peek(&mut buffer),
                 SocketState::TcpStream(stream) => stream.peek(&mut buffer),
-                _ => Err(std::io::Error::new(ErrorKind::Other, "invalid socket")),
+                _ => Err(std::io::Error::other("invalid socket")),
             };
             match result {
                 Ok(count) => {
@@ -477,7 +497,7 @@ pub(super) fn gethostbyname(vm: &mut Vm, stack_ptr: u32) -> u32 {
         return 0;
     }
     // Use sandbox fallback host if configured
-    let target_name = network_fallback_host(vm).unwrap_or(&name);
+    let target_name = network_redirect_host(vm).unwrap_or(&name);
     let addr = parse_ipv4(target_name)
         .or_else(|| resolve_host(target_name))
         .unwrap_or(default_addr_for_host(target_name));

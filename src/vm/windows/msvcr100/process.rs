@@ -50,8 +50,50 @@ define_stub_fn!(DLL, beep_impl, 0);
 define_stub_fn!(DLL, sleep_impl, 0);
 
 // Thread functions
-define_stub_fn!(DLL, beginthread_impl, 0);
-define_stub_fn!(DLL, beginthreadex_impl, 0);
+fn beginthread_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (start, stack_size, arg) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    if start == 0 {
+        if std::env::var("PE_VM_TRACE_THREADS").is_ok() {
+            eprintln!(
+                "[pe_vm] _beginthread ignored (start=0) stack_size=0x{stack_size:08X} arg=0x{arg:08X} eip=0x{:08X}",
+                vm.eip()
+            );
+        }
+        return 0;
+    }
+    if std::env::var("PE_VM_TRACE_THREADS").is_ok() {
+        eprintln!(
+            "[pe_vm] _beginthread start=0x{start:08X} stack_size=0x{stack_size:08X} arg=0x{arg:08X} eip=0x{:08X}",
+            vm.eip()
+        );
+    }
+    vm.queue_thread(start, arg)
+}
+
+fn beginthreadex_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (security, stack_size, start, arg, init_flag, thread_id_ptr) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32, u32);
+    if start == 0 {
+        if std::env::var("PE_VM_TRACE_THREADS").is_ok() {
+            eprintln!(
+                "[pe_vm] _beginthreadex ignored (start=0) security=0x{security:08X} stack_size=0x{stack_size:08X} arg=0x{arg:08X} flags=0x{init_flag:08X} thread_id_ptr=0x{thread_id_ptr:08X} eip=0x{:08X}",
+                vm.eip()
+            );
+        }
+        return 0;
+    }
+    if std::env::var("PE_VM_TRACE_THREADS").is_ok() {
+        eprintln!(
+            "[pe_vm] _beginthreadex start=0x{start:08X} security=0x{security:08X} stack_size=0x{stack_size:08X} arg=0x{arg:08X} flags=0x{init_flag:08X} thread_id_ptr=0x{thread_id_ptr:08X} eip=0x{:08X}",
+            vm.eip()
+        );
+    }
+    let handle = vm.queue_thread(start, arg);
+    if thread_id_ptr != 0 {
+        let _ = vm.write_u32(thread_id_ptr, handle);
+    }
+    handle
+}
 define_stub_fn!(DLL, endthread_impl, 0);
 define_stub_fn!(DLL, endthreadex_impl, 0);
 define_stub_fn!(DLL, threadhandle_impl, 0);
@@ -65,12 +107,29 @@ define_stub_fn!(DLL, environ, 0);
 define_stub_fn!(DLL, wenviron, 0);
 define_stub_fn!(DLL, pgmptr, 0);
 define_stub_fn!(DLL, wpgmptr, 0);
-define_stub_fn!(DLL, acmdln, 0);
+fn acmdln(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let line = vm
+        .env_value("PE_VM_COMMAND_LINE")
+        .or_else(|| vm.env_value("PE_VM_CMDLINE"))
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "pe_vm.exe".to_string());
+    if std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] _acmdln: {line}");
+    }
+    let mut bytes = line.into_bytes();
+    bytes.push(0);
+    vm.alloc_bytes(&bytes, 1).unwrap_or(0)
+}
 define_stub_fn!(DLL, wcmdln, 0);
 define_stub_fn!(DLL, initenv, 0);
 define_stub_fn!(DLL, winitenv, 0);
-define_stub_fn!(DLL, commode, 0);
-define_stub_fn!(DLL, fmode, 0);
+fn commode(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    vm.alloc_bytes(&0u32.to_le_bytes(), 4).unwrap_or(0)
+}
+
+fn fmode(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    vm.alloc_bytes(&0u32.to_le_bytes(), 4).unwrap_or(0)
+}
 define_stub_fn!(DLL, osplatform, 0);
 define_stub_fn!(DLL, osver, 0);
 define_stub_fn!(DLL, winver, 0);
@@ -78,11 +137,74 @@ define_stub_fn!(DLL, winmajor, 0);
 define_stub_fn!(DLL, winminor, 0);
 define_stub_fn!(DLL, fls_getvalue, 0);
 define_stub_fn!(DLL, fls_setvalue, 0);
-define_stub_fn!(DLL, set_app_type, 0);
+fn set_app_type(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0
+}
 define_stub_fn!(DLL, set_flsgetvalue, 0);
 define_stub_fn!(DLL, get_flsindex, 0);
 define_stub_fn!(DLL, get_tlsindex, 0);
-define_stub_fn!(DLL, getmainargs, 0);
+fn getmainargs(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (argc_ptr, argv_ptr_ptr, env_ptr, _expand, _startup) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    let line = vm
+        .env_value("PE_VM_COMMAND_LINE")
+        .or_else(|| vm.env_value("PE_VM_CMDLINE"))
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "pe_vm.exe".to_string());
+    let args = parse_command_line(&line);
+    if std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] __getmainargs argc={} argv={:?}", args.len(), args);
+    }
+    let mut argv_ptrs = Vec::with_capacity(args.len().saturating_add(1));
+    for arg in args.iter() {
+        let mut bytes = arg.as_bytes().to_vec();
+        bytes.push(0);
+        let ptr = vm.alloc_bytes(&bytes, 1).unwrap_or(0);
+        argv_ptrs.push(ptr);
+    }
+    argv_ptrs.push(0);
+    let mut argv_bytes = Vec::with_capacity(argv_ptrs.len() * 4);
+    for ptr in argv_ptrs {
+        argv_bytes.extend_from_slice(&ptr.to_le_bytes());
+    }
+    let argv_ptr = vm.alloc_bytes(&argv_bytes, 4).unwrap_or(0);
+    if argc_ptr != 0 {
+        let _ = vm.write_u32(argc_ptr, args.len() as u32);
+    }
+    if argv_ptr_ptr != 0 {
+        let _ = vm.write_u32(argv_ptr_ptr, argv_ptr);
+    }
+    if env_ptr != 0 {
+        let _ = vm.write_u32(env_ptr, 0);
+    }
+    0
+}
+
+fn parse_command_line(line: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let chars = line.chars();
+    for ch in chars {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ' ' | '\t' if !in_quotes => {
+                if !current.is_empty() {
+                    args.push(current);
+                    current = String::new();
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    if args.is_empty() {
+        args.push("pe_vm.exe".to_string());
+    }
+    args
+}
 define_stub_fn!(DLL, wgetmainargs, 0);
 define_stub_fn!(DLL, configure_narrow_argv, 0);
 define_stub_fn!(DLL, configure_wide_argv, 0);

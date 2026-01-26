@@ -201,6 +201,36 @@ pub(super) fn write_i64(vm: &mut Vm, addr: u32, value: i64) -> Result<(), VmErro
     vm.write_u64(addr, value as u64)
 }
 
+fn round_ties_even(value: f64) -> f64 {
+    if !value.is_finite() {
+        return value;
+    }
+    let abs = value.abs();
+    if abs >= (1u64 << 53) as f64 {
+        return value.round();
+    }
+    let int_part = abs.floor();
+    let frac = abs - int_part;
+    if frac == 0.5 {
+        let even = (int_part as u64).is_multiple_of(2);
+        let adjusted = if even { int_part } else { int_part + 1.0 };
+        adjusted.copysign(value)
+    } else {
+        value.round()
+    }
+}
+
+pub(super) fn round_fpu(value: f64, control_word: u16) -> f64 {
+    let mode = (control_word >> 10) & 0x3;
+    match mode {
+        0 => round_ties_even(value),
+        1 => value.floor(),
+        2 => value.ceil(),
+        3 => value.trunc(),
+        _ => value,
+    }
+}
+
 pub(super) fn mem_address(vm: &Vm, modrm: &ModRm, segment: u32) -> Result<u32, VmError> {
     if modrm.mod_bits == 3 {
         return Err(VmError::UnsupportedInstruction(0));
@@ -252,7 +282,8 @@ pub(crate) fn exec(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), V
             if std::env::var("PE_VM_TRACE_FPU").is_ok() {
                 eprintln!("[pe_vm] FRNDINT value={value} eip=0x{:08X}", vm.eip());
             }
-            vm.fpu_set_st(0, value.round())?;
+            let rounded = round_fpu(value, vm.fpu_control());
+            vm.fpu_set_st(0, rounded)?;
         }
         FpuInstruction::Fsqrt => {
             let value = vm.fpu_st(0)?;

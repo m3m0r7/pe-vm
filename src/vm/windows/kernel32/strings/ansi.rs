@@ -1,5 +1,4 @@
 use crate::vm::Vm;
-use crate::vm_args;
 
 use super::helpers::{compare_strings, read_bytes, read_string_arg};
 
@@ -85,7 +84,8 @@ fn lstrcat_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     }
     let mut dest_text = read_bytes(vm, dest, -1);
     let src_text = read_bytes(vm, src, -1);
-    if std::env::var("PE_VM_TRACE").is_ok() {
+    let trace_str = std::env::var("PE_VM_TRACE_STR").is_ok();
+    if std::env::var("PE_VM_TRACE").is_ok() || trace_str {
         let dest_raw = read_raw_bytes(vm, dest, 32);
         let src_raw = read_raw_bytes(vm, src, 32);
         eprintln!(
@@ -95,7 +95,7 @@ fn lstrcat_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
         );
     }
     dest_text.extend_from_slice(&src_text);
-    if std::env::var("PE_VM_TRACE").is_ok() {
+    if std::env::var("PE_VM_TRACE").is_ok() || trace_str {
         eprintln!(
             "[pe_vm] lstrcatA dest=0x{dest:08X} result_text={:?}",
             render_bytes(&dest_text)
@@ -112,6 +112,7 @@ fn lstrcmp_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let right = read_string_arg(vm, stack_ptr + 8);
     let result = compare_strings(&left, &right) as u32;
     if std::env::var("PE_VM_TRACE_STR").is_ok() {
+        let ret_addr = vm.read_u32(stack_ptr).unwrap_or(0);
         let left_raw = if left_ptr == 0 {
             String::new()
         } else {
@@ -123,7 +124,7 @@ fn lstrcmp_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
             read_raw_bytes(vm, right_ptr, 32)
         };
         eprintln!(
-            "[pe_vm] lstrcmpA left_ptr=0x{left_ptr:08X} right_ptr=0x{right_ptr:08X} left={left:?} right={right:?} left_raw={left_raw} right_raw={right_raw} result={result}"
+            "[pe_vm] lstrcmpA left_ptr=0x{left_ptr:08X} right_ptr=0x{right_ptr:08X} left={left:?} right={right:?} left_raw={left_raw} right_raw={right_raw} result={result} ret=0x{ret_addr:08X}"
         );
     }
     result
@@ -278,7 +279,6 @@ fn update_atl_string_len_mfc(vm: &mut Vm, data_ptr: u32, len: usize) {
 mod tests {
     use super::*;
     use crate::vm::{Architecture, VmConfig};
-    use crate::vm_set_args;
 
     fn create_test_vm() -> Vm {
         let mut vm = Vm::new(VmConfig::new().architecture(Architecture::X86)).expect("vm");

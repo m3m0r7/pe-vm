@@ -1,7 +1,6 @@
 //! Time conversion stubs.
 
 use crate::vm::Vm;
-use crate::vm_args;
 
 const SECS_PER_DAY: f64 = 86_400.0;
 const MSECS_PER_DAY: f64 = 86_400_000.0;
@@ -142,7 +141,7 @@ pub(super) fn variant_time_to_system_time(vm: &mut Vm, stack_ptr: u32) -> u32 {
 }
 
 fn is_valid_date(year: i32, month: u32, day: u32) -> bool {
-    if year < 1 || month < 1 || month > 12 {
+    if year < 1 || !(1..=12).contains(&month) {
         return false;
     }
     let dim = days_in_month(year, month);

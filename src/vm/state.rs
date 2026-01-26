@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use crate::architecture::intel::x86::X86Executor;
@@ -32,6 +32,7 @@ pub struct Registers {
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Flags {
     pub(crate) cf: bool,
+    pub(crate) pf: bool,
     pub(crate) zf: bool,
     pub(crate) sf: bool,
     pub(crate) of: bool,
@@ -89,8 +90,34 @@ pub(crate) struct AtlStringMgr {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingThread {
+    pub(crate) handle: u32,
     pub(crate) entry: u32,
     pub(crate) param: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ThreadMessage {
+    pub(crate) hwnd: u32,
+    pub(crate) msg: u32,
+    pub(crate) wparam: u32,
+    pub(crate) lparam: u32,
+    pub(crate) time: u32,
+    pub(crate) pt_x: i32,
+    pub(crate) pt_y: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ThreadpoolTimer {
+    pub(crate) callback: u32,
+    pub(crate) context: u32,
+    pub(crate) active: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ThreadpoolWait {
+    pub(crate) callback: u32,
+    pub(crate) context: u32,
+    pub(crate) active: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +146,7 @@ pub struct Vm {
     pub(super) heap_end: usize,
     pub(super) heap_cursor: usize,
     pub(super) heap_allocs: HashMap<u32, usize>,
+    pub(super) heap_free: BTreeMap<usize, usize>,
     pub(super) fs_base: u32,
     pub(super) gs_base: u32,
     pub(super) env: BTreeMap<String, String>,
@@ -141,6 +169,9 @@ pub struct Vm {
     pub(super) find_next_handle: u32,
     pub(super) event_handles: HashMap<u32, EventHandle>,
     pub(super) event_next_handle: u32,
+    pub(super) threadpool_timers: HashMap<u32, ThreadpoolTimer>,
+    pub(super) threadpool_waits: HashMap<u32, ThreadpoolWait>,
+    pub(super) threadpool_next_handle: u32,
     pub(super) tls_values: HashMap<u32, u32>,
     pub(super) tls_next_index: u32,
     pub(super) unhandled_exception_filter: u32,
@@ -157,6 +188,7 @@ pub struct Vm {
     pub(super) atl_string_mgr: Option<AtlStringMgr>,
     pub(super) pending_threads: Vec<PendingThread>,
     pub(super) next_thread_handle: u32,
+    pub(super) thread_messages: VecDeque<ThreadMessage>,
     pub(super) stdout: Arc<Mutex<Vec<u8>>>,
     pub(super) executor: X86Executor,
     pub(super) fpu: FpuState,

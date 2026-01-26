@@ -17,7 +17,7 @@ use super::helpers::resolve_typeinfo_info;
 use args::{build_invoke_values, trace_values};
 use dispatch::{detect_thiscall, valid_vtable, vtable_entry};
 use layout::{read_stack_slots, select_invoke_args};
-use variants::{read_retval_value, trace_out_params, write_variant_value};
+use variants::{free_invoke_allocs, read_retval_value, trace_out_params, write_variant_value};
 
 const CC_STDCALL: u16 = 0x4;
 
@@ -28,7 +28,6 @@ pub(super) fn typeinfo_invoke(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let Some(info) = typelib::get_typeinfo(info_id) else {
         return DISP_E_MEMBERNOTFOUND;
     };
-    vm.set_last_com_out_params(Vec::new());
     let slots = read_stack_slots(vm, stack_ptr);
     if std::env::var("PE_VM_TRACE_COM").is_ok() {
         let mut line = format!("[pe_vm] ITypeInfo::Invoke stack thiscall={thiscall}");
@@ -151,6 +150,7 @@ pub(super) fn typeinfo_invoke(vm: &mut Vm, stack_ptr: u32) -> u32 {
         eprintln!("[pe_vm] ITypeInfo::Invoke instance_ptr=0x{instance_ptr:08X}");
     }
     if !valid_vtable(vm, instance_ptr, func.vtable_offset) {
+        free_invoke_allocs(vm, &invoke_values.owned_allocs);
         return E_NOTIMPL;
     }
     let entry = match vtable_entry(vm, instance_ptr, func.vtable_offset) {
@@ -172,6 +172,7 @@ pub(super) fn typeinfo_invoke(vm: &mut Vm, stack_ptr: u32) -> u32 {
         if std::env::var("PE_VM_TRACE_COM").is_ok() {
             eprintln!("[pe_vm] ITypeInfo::Invoke vtable lookup failed");
         }
+        free_invoke_allocs(vm, &invoke_values.owned_allocs);
         return E_NOTIMPL;
     }
     if std::env::var("PE_VM_TRACE_COM").is_ok() {
@@ -202,52 +203,55 @@ pub(super) fn typeinfo_invoke(vm: &mut Vm, stack_ptr: u32) -> u32 {
         call_args.extend(invoke_values.values.iter().cloned());
         vm.execute_at_with_stack(entry, &call_args)
     };
-    let result = match result {
-        Ok(value) => value,
-        Err(err) => {
-            if std::env::var("PE_VM_TRACE_COM").is_ok() {
-                eprintln!("[pe_vm] ITypeInfo::Invoke call failed: {err}");
+    let result_code = (|| {
+        let result = match result {
+            Ok(value) => value,
+            Err(err) => {
+                if std::env::var("PE_VM_TRACE_COM").is_ok() {
+                    eprintln!("[pe_vm] ITypeInfo::Invoke call failed: {err}");
+                }
+                // Return E_FAIL for runtime errors (memory access, etc.)
+                // E_NOTIMPL is reserved for unimplemented methods
+                return E_FAIL;
             }
-            // Return E_FAIL for runtime errors (memory access, etc.)
-            // E_NOTIMPL is reserved for unimplemented methods
-            return E_FAIL;
-        }
-    };
-    trace_out_params(vm, &invoke_values.out_params);
-    vm.set_last_com_out_params(invoke_values.out_params);
-    let retval_value = invoke_values.retval_param.and_then(|(index, vt)| {
-        let Some(Value::U32(ptr)) = invoke_values.values.get(index) else {
-            return None;
         };
-        read_retval_value(vm, *ptr, vt).ok()
-    });
-    if std::env::var("PE_VM_TRACE_COM").is_ok() {
-        eprintln!(
-            "[pe_vm] ITypeInfo::Invoke returned eax=0x{result:08X} ret_vt=0x{:04X}",
-            func.ret_vt
-        );
-    }
-    if result_ptr != 0 && func.ret_vt != VT_VOID && func.ret_vt != VT_EMPTY {
-        let result_write = if func.ret_vt == VT_HRESULT {
-            if let Some((vt, value)) = retval_value {
-                write_variant_value(vm, result_ptr, vt, value)
+        trace_out_params(vm, &invoke_values.out_params);
+        let retval_value = invoke_values.retval_param.and_then(|(index, vt)| {
+            let Some(Value::U32(ptr)) = invoke_values.values.get(index) else {
+                return None;
+            };
+            read_retval_value(vm, *ptr, vt).ok()
+        });
+        if std::env::var("PE_VM_TRACE_COM").is_ok() {
+            eprintln!(
+                "[pe_vm] ITypeInfo::Invoke returned eax=0x{result:08X} ret_vt=0x{:04X}",
+                func.ret_vt
+            );
+        }
+        if result_ptr != 0 && func.ret_vt != VT_VOID && func.ret_vt != VT_EMPTY {
+            let result_write = if func.ret_vt == VT_HRESULT {
+                if let Some((vt, value)) = retval_value {
+                    write_variant_value(vm, result_ptr, vt, value)
+                } else {
+                    write_variant_value(vm, result_ptr, VT_I4, result)
+                }
             } else {
-                write_variant_value(vm, result_ptr, VT_I4, result)
+                write_variant_value(vm, result_ptr, func.ret_vt, result)
+            };
+            if result_write.is_err() {
+                return DISP_E_TYPEMISMATCH;
             }
-        } else {
-            write_variant_value(vm, result_ptr, func.ret_vt, result)
-        };
-        if result_write.is_err() {
-            return DISP_E_TYPEMISMATCH;
         }
-    }
-    if arg_err != 0 {
-        let _ = vm.write_u32(arg_err, 0);
-    }
-    if func.ret_vt == VT_HRESULT {
-        return result;
-    }
-    S_OK
+        if arg_err != 0 {
+            let _ = vm.write_u32(arg_err, 0);
+        }
+        if func.ret_vt == VT_HRESULT {
+            return result;
+        }
+        S_OK
+    })();
+    free_invoke_allocs(vm, &invoke_values.owned_allocs);
+    result_code
 }
 
 fn select_invoke_func(

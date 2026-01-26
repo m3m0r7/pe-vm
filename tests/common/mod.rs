@@ -28,14 +28,14 @@ pub fn build_test_dll() -> Vec<u8> {
 
     // File header.
     let file_off = pe_off + 4;
-    write_u16(&mut image, file_off + 0, 0x14C); // Machine x86
+    write_u16(&mut image, file_off, 0x14C); // Machine x86
     write_u16(&mut image, file_off + 2, 2); // NumberOfSections
     write_u16(&mut image, file_off + 16, 0xE0); // SizeOfOptionalHeader
     write_u16(&mut image, file_off + 18, 0x210E); // Characteristics (DLL)
 
     // Optional header (PE32).
     let opt_off = file_off + 20;
-    write_u16(&mut image, opt_off + 0x00, 0x10B);
+    write_u16(&mut image, opt_off, 0x10B);
     write_u32(&mut image, opt_off + 0x04, TEXT_RAW_SIZE); // SizeOfCode
     write_u32(&mut image, opt_off + 0x08, RDATA_RAW_SIZE); // SizeOfInitializedData
     write_u32(&mut image, opt_off + 0x10, TEXT_RVA); // EntryPoint
@@ -57,7 +57,7 @@ pub fn build_test_dll() -> Vec<u8> {
 
     // Data directories.
     let data_dir_off = opt_off + 0x60;
-    write_u32(&mut image, data_dir_off + 0x00, RDATA_RVA + 0x00); // Export table
+    write_u32(&mut image, data_dir_off, RDATA_RVA); // Export table
     write_u32(&mut image, data_dir_off + 0x04, 0x40);
     write_u32(&mut image, data_dir_off + 0x08, RDATA_RVA + 0x48); // Import table
     write_u32(&mut image, data_dir_off + 0x0C, 0x28);
@@ -147,6 +147,7 @@ pub fn build_test_dll() -> Vec<u8> {
     image
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_section(
     image: &mut [u8],
     offset: usize,

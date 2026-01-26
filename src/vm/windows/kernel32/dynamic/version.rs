@@ -1,5 +1,4 @@
 use crate::vm::Vm;
-use crate::vm_args;
 
 pub(super) fn register(vm: &mut Vm) {
     vm.register_import_any_stdcall("GetVersion", crate::vm::stdcall_args(0), get_version);

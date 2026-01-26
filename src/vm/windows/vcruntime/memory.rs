@@ -1,7 +1,6 @@
 //! VCRUNTIME memory stubs.
 
 use crate::vm::Vm;
-use crate::vm_args;
 
 pub fn register(vm: &mut Vm) {
     vm.register_import("VCRUNTIME140.dll", "memset", memset);
@@ -29,7 +28,6 @@ fn memset(vm: &mut Vm, stack_ptr: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::vm::{Architecture, VmConfig};
-    use crate::vm_set_args;
 
     fn create_test_vm() -> Vm {
         let mut vm = Vm::new(VmConfig::new().architecture(Architecture::X86)).expect("vm");

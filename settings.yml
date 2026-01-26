@@ -6,10 +6,18 @@
 #  properties:
 #    # Guest OS mode for the VM (windows/unix/mac).
 #    os: windows
-#    # Registry file path (.reg or .yml) loaded into the Windows registry model.
-#    path: /path/to/registry.reg
+#    # Registry file path(s) (.reg or .yml) loaded into the Windows registry model.
+#    # Windows only.
+#    # A list merges in order (later entries override earlier ones).
+#    registry_paths:
+#      - /path/to/base.reg
+#      - /path/to/override.yml
 #  # Renderer mode for MessageBox output (sdl, stdout, silent). Default: sdl.
 #  renderer: sdl
+#  # Execution instruction limit (0 = unlimited). Default: 1000000.
+#  execution_limit: 1000000
+#  # Heap size in bytes for the guest process. Default: 0x800000 (8MB).
+#  heap_size: 8388608
 #  # Guest-to-host path mappings used for file resolution.
 #  paths:
 #    # "Guest path": "Host path" (use escaped backslashes for Windows paths).
@@ -25,8 +33,11 @@
 #sandbox:
 #  # Enable WinInet HTTP stubs; requests are allowed when network is enabled.
 #  network:
-#    # Host name used when a target host is empty in WinInet calls.
-#    fallback_host: 127.0.0.1
+#    # Host used to redirect WinInet connections (overrides target host).
+#    redirect_host: 127.0.0.1
+#    # Optional host overrides for DNS-free routing (host -> host[:port]).
+#    # hosts:
+#    #   "example.com": "127.0.0.1:8080"
 
 #bypass:
 #  # Bypass configuration for unimplemented or stub features.

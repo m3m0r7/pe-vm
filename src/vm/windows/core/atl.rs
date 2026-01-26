@@ -144,7 +144,20 @@ fn atl_allocate(vm: &mut Vm, stack_ptr: u32) -> u32 {
     vm.alloc_bytes(&bytes, 4).unwrap_or(0)
 }
 
-fn atl_free(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+fn atl_free(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (p_data,) = crate::vm_args!(vm, stack_ptr; u32);
+    if p_data == 0 || !vm.contains_addr(p_data) {
+        return 0;
+    }
+    let refs = vm.read_u32(p_data.wrapping_add(12)).unwrap_or(0) as i32;
+    if refs < 0 {
+        return 0;
+    }
+    let new_refs = refs.saturating_sub(1);
+    let _ = vm.write_u32(p_data.wrapping_add(12), new_refs as u32);
+    if new_refs == 0 {
+        let _ = vm.heap_free(p_data);
+    }
     0
 }
 

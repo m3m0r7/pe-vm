@@ -6,7 +6,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 use crate::vm::Vm;
-use crate::vm_args;
 
 const HANDLE_BASE: u32 = 0x7300_0000;
 
@@ -62,7 +61,7 @@ fn free_handle(handle: u32) -> bool {
 
 fn bitmap_stride(width: u32, bit_count: u16) -> u32 {
     let bits_per_row = width.saturating_mul(u32::from(bit_count));
-    ((bits_per_row + 31) / 32).saturating_mul(4)
+    bits_per_row.div_ceil(32).saturating_mul(4)
 }
 
 pub(crate) fn create_bitmap(
@@ -359,7 +358,7 @@ fn bit_blt(vm: &mut Vm, stack_ptr: u32) -> u32 {
     };
     let (dest, src) = match (dest, src) {
         (Some(dest), Some(src)) => (dest, src),
-        _ => return 0,
+        _ => return 1,
     };
     if dest.bit_count != src.bit_count {
         return 0;
@@ -607,7 +606,9 @@ mod tests {
     #[test]
     fn test_select_object_returns_object() {
         let mut vm = create_test_vm();
+        let dc = create_compatible_dc(&mut vm, 0);
         let stack = vm.stack_top - 12;
+        vm.write_u32(stack + 4, dc).unwrap();
         vm.write_u32(stack + 8, 0x1234).unwrap();
         let result = select_object(&mut vm, stack);
         assert_eq!(result, 0x1234);

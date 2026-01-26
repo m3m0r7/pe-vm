@@ -1,14 +1,10 @@
 //! Kernel32 process-related stubs.
 
-use crate::define_stub_fn;
 use crate::vm::windows::kernel32::DLL_NAME;
 use crate::vm::Vm;
-use crate::vm_args;
-use crate::{read_str_arg, read_wstr_arg};
+use crate::vm::state::EventHandle;
 
-define_stub_fn!(DLL_NAME, is_debugger_present, 0);
 define_stub_fn!(DLL_NAME, exit_process, 0);
-define_stub_fn!(DLL_NAME, create_process_a, 0);
 
 pub fn register(vm: &mut Vm) {
     vm.register_import_stdcall(
@@ -79,6 +75,78 @@ pub fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         DLL_NAME,
+        "CreateProcessW",
+        crate::vm::stdcall_args(10),
+        create_process_w,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "GetExitCodeProcess",
+        crate::vm::stdcall_args(2),
+        get_exit_code_process,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "DuplicateHandle",
+        crate::vm::stdcall_args(7),
+        duplicate_handle,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "GetProcessAffinityMask",
+        crate::vm::stdcall_args(3),
+        get_process_affinity_mask,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "SetProcessAffinityMask",
+        crate::vm::stdcall_args(2),
+        set_process_affinity_mask,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "GetNumaHighestNodeNumber",
+        crate::vm::stdcall_args(1),
+        get_numa_highest_node_number,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "RtlCaptureStackBackTrace",
+        crate::vm::stdcall_args(4),
+        rtl_capture_stack_back_trace,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "OpenProcess",
+        crate::vm::stdcall_args(3),
+        open_process,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "ProcessIdToSessionId",
+        crate::vm::stdcall_args(2),
+        process_id_to_session_id,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "CreateToolhelp32Snapshot",
+        crate::vm::stdcall_args(2),
+        create_toolhelp32_snapshot,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "Process32First",
+        crate::vm::stdcall_args(2),
+        process32_first,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "Process32Next",
+        crate::vm::stdcall_args(2),
+        process32_next,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
         "OutputDebugStringW",
         crate::vm::stdcall_args(1),
         output_debug_string_w,
@@ -97,6 +165,10 @@ pub fn register(vm: &mut Vm) {
     );
 }
 
+fn is_debugger_present(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0
+}
+
 fn get_current_process_id(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     // Returns a fixed process ID for the emulated process.
     1
@@ -105,6 +177,190 @@ fn get_current_process_id(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
 fn get_current_thread_id(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     // Returns a fixed thread ID for the main thread.
     1
+}
+
+fn alloc_signaled_event(vm: &mut Vm) -> u32 {
+    let handle = vm.event_next_handle;
+    vm.event_next_handle = vm.event_next_handle.wrapping_add(1);
+    vm.event_handles.insert(
+        handle,
+        EventHandle {
+            manual_reset: true,
+            signaled: true,
+            name: None,
+        },
+    );
+    handle
+}
+
+fn create_process_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (
+        app_ptr,
+        cmd_ptr,
+        _proc_attr,
+        _thread_attr,
+        inherit_handles,
+        creation_flags,
+        _env_ptr,
+        dir_ptr,
+        _startup_info_ptr,
+        proc_info_ptr,
+    ) = vm_args!(
+        vm,
+        stack_ptr;
+        u32, u32, u32, u32, u32, u32, u32, u32, u32, u32
+    );
+    let app = read_str_arg!(vm, app_ptr);
+    let cmd = read_str_arg!(vm, cmd_ptr);
+    let dir = read_str_arg!(vm, dir_ptr);
+    if std::env::var("PE_VM_TRACE_PROC").is_ok() || std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!(
+            "[pe_vm] CreateProcessA app={app:?} cmd={cmd:?} dir={dir:?} inherit={} flags=0x{creation_flags:08X} proc_info=0x{proc_info_ptr:08X}",
+            inherit_handles
+        );
+    }
+    if std::env::var("PE_VM_FAKE_CREATE_PROCESS").is_err() {
+        return 0;
+    }
+    let process_handle = alloc_signaled_event(vm);
+    let thread_handle = alloc_signaled_event(vm);
+    if proc_info_ptr != 0 {
+        let _ = vm.write_u32(proc_info_ptr, process_handle);
+        let _ = vm.write_u32(proc_info_ptr.wrapping_add(4), thread_handle);
+        let _ = vm.write_u32(proc_info_ptr.wrapping_add(8), process_handle);
+        let _ = vm.write_u32(proc_info_ptr.wrapping_add(12), thread_handle);
+    }
+    vm.set_last_error(0);
+    1
+}
+
+fn create_process_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (
+        app_ptr,
+        cmd_ptr,
+        _proc_attr,
+        _thread_attr,
+        inherit_handles,
+        creation_flags,
+        _env_ptr,
+        dir_ptr,
+        _startup_info_ptr,
+        proc_info_ptr,
+    ) = vm_args!(
+        vm,
+        stack_ptr;
+        u32, u32, u32, u32, u32, u32, u32, u32, u32, u32
+    );
+    let app = read_wstr_arg!(vm, app_ptr);
+    let cmd = read_wstr_arg!(vm, cmd_ptr);
+    let dir = read_wstr_arg!(vm, dir_ptr);
+    if std::env::var("PE_VM_TRACE_PROC").is_ok() || std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!(
+            "[pe_vm] CreateProcessW app={app:?} cmd={cmd:?} dir={dir:?} inherit={} flags=0x{creation_flags:08X} proc_info=0x{proc_info_ptr:08X}",
+            inherit_handles
+        );
+    }
+    if std::env::var("PE_VM_FAKE_CREATE_PROCESS").is_err() {
+        return 0;
+    }
+    let process_handle = alloc_signaled_event(vm);
+    let thread_handle = alloc_signaled_event(vm);
+    if proc_info_ptr != 0 {
+        let _ = vm.write_u32(proc_info_ptr, process_handle);
+        let _ = vm.write_u32(proc_info_ptr.wrapping_add(4), thread_handle);
+        let _ = vm.write_u32(proc_info_ptr.wrapping_add(8), process_handle);
+        let _ = vm.write_u32(proc_info_ptr.wrapping_add(12), thread_handle);
+    }
+    vm.set_last_error(0);
+    1
+}
+
+fn get_exit_code_process(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_handle, out_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    if out_ptr != 0 {
+        let _ = vm.write_u32(out_ptr, 0x103);
+    }
+    1
+}
+
+fn duplicate_handle(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_src_proc, src_handle, _dst_proc, target_ptr, _access, _inherit, _options) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32, u32, u32);
+    if target_ptr != 0 {
+        let _ = vm.write_u32(target_ptr, src_handle);
+    }
+    1
+}
+
+fn get_process_affinity_mask(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_handle, proc_ptr, sys_ptr) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    if proc_ptr != 0 {
+        let _ = vm.write_u32(proc_ptr, 1);
+    }
+    if sys_ptr != 0 {
+        let _ = vm.write_u32(sys_ptr, 1);
+    }
+    1
+}
+
+fn set_process_affinity_mask(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    1
+}
+
+fn get_numa_highest_node_number(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (out_ptr,) = vm_args!(vm, stack_ptr; u32);
+    if out_ptr != 0 {
+        let _ = vm.write_u32(out_ptr, 0);
+    }
+    1
+}
+
+fn rtl_capture_stack_back_trace(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_skip, _capture, _out_ptr, hash_ptr) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    if hash_ptr != 0 {
+        let _ = vm.write_u32(hash_ptr, 0);
+    }
+    0
+}
+
+fn open_process(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_access, _inherit, _pid) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    let handle = alloc_signaled_event(vm);
+    vm.set_last_error(0);
+    handle
+}
+
+fn process_id_to_session_id(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_pid, out_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    if out_ptr != 0 {
+        let _ = vm.write_u32(out_ptr, 1);
+    }
+    vm.set_last_error(0);
+    1
+}
+
+fn create_toolhelp32_snapshot(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_flags, _pid) = vm_args!(vm, stack_ptr; u32, u32);
+    let handle = alloc_signaled_event(vm);
+    vm.set_last_error(0);
+    handle
+}
+
+fn process32_first(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_snapshot, entry_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    if entry_ptr != 0 {
+        let _ = vm.write_u32(entry_ptr, 296);
+        let _ = vm.write_u32(entry_ptr.wrapping_add(8), 1);
+        let _ = vm.write_bytes(entry_ptr.wrapping_add(36), b"pe_vm.exe\0");
+    }
+    vm.set_last_error(0);
+    1
+}
+
+fn process32_next(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_snapshot, _entry_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    vm.set_last_error(0);
+    0
 }
 
 fn output_debug_string_w(vm: &mut Vm, stack_ptr: u32) -> u32 {

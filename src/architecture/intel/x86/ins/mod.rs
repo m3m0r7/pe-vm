@@ -3,6 +3,7 @@
 mod add;
 mod atomic;
 mod bit;
+mod bound;
 mod control;
 mod core;
 mod extended;
@@ -167,6 +168,9 @@ pub(crate) fn build_instruction_set() -> InstructionSet {
     // POP register
     inst.register_range(PopEax, PopEdi, stack::pop_reg);
 
+    // BOUND instruction
+    inst.register(Bound, bound::bound);
+
     // PUSH/IMUL immediates
     inst.register(PushImm32, stack::push_imm32);
     inst.register(ImulRm32Imm32, imul::imul_rm32_imm32);
@@ -209,10 +213,11 @@ pub(crate) fn build_instruction_set() -> InstructionSet {
     // XCHG EAX, reg
     inst.register_range(XchgEaxEcx, XchgEaxEdi, atomic::xchg_eax_reg);
 
-    // CDQ, FWAIT, PUSHFD
+    // CDQ, FWAIT, PUSHFD, POPFD
     inst.register(Cdq, system::cdq);
     inst.register(Fwait, system::fwait);
     inst.register(Pushfd, stack::pushfd);
+    inst.register(Popfd, stack::popfd);
 
     // MOV with memory offset
     inst.register(MovMoffsToAl, mov::mov_moffs_to_al);
@@ -227,6 +232,8 @@ pub(crate) fn build_instruction_set() -> InstructionSet {
     inst.register(TestEaxImm32, logic::test_eax_imm32);
     inst.register(Stosb, mov::stosb);
     inst.register(Stosd, mov::stosd);
+    inst.register(Lodsb, mov::lodsb);
+    inst.register(Lodsd, mov::lodsd);
     inst.register(Scasb, mov::scasb);
     inst.register(Scasd, mov::scasd);
 

@@ -216,7 +216,8 @@ fn adc8(vm: &mut Vm, a: u8, b: u8) -> u8 {
     let of = ((a ^ result) & (b_with_carry ^ result) & sign) != 0;
     let zf = result == 0;
     let sf = (result & sign) != 0;
-    vm.set_flags(zf, sf, of, cf);
+    let pf = super::core::parity_even(result);
+    vm.set_flags(zf, sf, of, cf, pf);
     result
 }
 
@@ -230,6 +231,7 @@ fn adc32(vm: &mut Vm, a: u32, b: u32) -> u32 {
     let of = ((a ^ result) & (b_with_carry ^ result) & sign) != 0;
     let zf = result == 0;
     let sf = (result & sign) != 0;
-    vm.set_flags(zf, sf, of, cf);
+    let pf = super::core::parity_even(result as u8);
+    vm.set_flags(zf, sf, of, cf, pf);
     result
 }

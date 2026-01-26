@@ -569,7 +569,7 @@ impl VmSetArg for String {
 }
 
 #[cfg(test)]
-impl<'a> VmSetArg for &'a [u8] {
+impl VmSetArg for &[u8] {
     fn write(self, vm: &mut Vm, offset: u32) {
         let ptr = vm.alloc_bytes(self, 1).unwrap();
         vm.write_u32(offset, ptr).unwrap();

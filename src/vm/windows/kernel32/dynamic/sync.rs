@@ -1,6 +1,5 @@
 use crate::vm::state::EventHandle;
 use crate::vm::Vm;
-use crate::vm_args;
 
 const CREATE_EVENT_MANUAL_RESET: u32 = 0x0000_0001;
 const CREATE_EVENT_INITIAL_SET: u32 = 0x0000_0002;

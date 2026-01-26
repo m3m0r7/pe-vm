@@ -70,8 +70,6 @@ define_stub_fn!(DLL, huge, 0);
 define_stub_fn!(DLL, fpreset, 0);
 define_stub_fn!(DLL, control87, 0);
 define_stub_fn!(DLL, control87_2, 0);
-define_stub_fn!(DLL, controlfp, 0);
-define_stub_fn!(DLL, controlfp_s, 0);
 define_stub_fn!(DLL, statusfp, 0);
 define_stub_fn!(DLL, statusfp2, 0);
 define_stub_fn!(DLL, clearfp, 0);
@@ -102,6 +100,29 @@ define_stub_fn!(DLL, libm_sse2_sin, 0);
 define_stub_fn!(DLL, libm_sse2_sinf, 0);
 define_stub_fn!(DLL, libm_sse2_tan, 0);
 define_stub_fn!(DLL, libm_sse2_tanf, 0);
+
+fn controlfp(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (new_control, mask) = vm_args!(vm, stack_ptr; u32, u32);
+    let value = new_control & mask;
+    if std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] _controlfp new=0x{new_control:08X} mask=0x{mask:08X} -> 0x{value:08X}");
+    }
+    value
+}
+
+fn controlfp_s(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (current_ptr, new_control, mask) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    let value = new_control & mask;
+    if current_ptr != 0 {
+        let _ = vm.write_u32(current_ptr, value);
+    }
+    if std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!(
+            "[pe_vm] _controlfp_s current_ptr=0x{current_ptr:08X} new=0x{new_control:08X} mask=0x{mask:08X} -> 0x{value:08X}"
+        );
+    }
+    0
+}
 
 pub fn register(vm: &mut Vm) {
     // Intrinsic math (CI = compiler intrinsic)

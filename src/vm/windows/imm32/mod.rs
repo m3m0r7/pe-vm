@@ -2,10 +2,33 @@
 
 pub const DLL_NAME: &str = "IMM32.dll";
 
-use crate::define_stub_fn;
 use crate::vm::Vm;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
-define_stub_fn!(DLL_NAME, imm_associate_context, 0);
+fn imm_states() -> &'static Mutex<HashMap<u32, u32>> {
+    static STATES: OnceLock<Mutex<HashMap<u32, u32>>> = OnceLock::new();
+    STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn imm_associate_context(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (hwnd, himc) = vm_args!(vm, stack_ptr; u32, u32);
+    if hwnd == 0 {
+        return 0;
+    }
+    let mut states = imm_states().lock().expect("imm states");
+    let prev = if himc == 0 {
+        states.remove(&hwnd).unwrap_or(0)
+    } else {
+        states.insert(hwnd, himc).unwrap_or(0)
+    };
+    if std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!(
+            "[pe_vm] ImmAssociateContext hwnd=0x{hwnd:08X} himc=0x{himc:08X} prev=0x{prev:08X}"
+        );
+    }
+    prev
+}
 
 // Register minimal IMM32 entry points used by GUI DLLs.
 pub fn register(vm: &mut Vm) {

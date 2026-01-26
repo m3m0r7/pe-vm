@@ -1,8 +1,8 @@
 use crate::vm::state::{FindEntry, FindHandle};
 use crate::vm::Vm;
-use crate::vm_args;
 
 use super::constants::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,6 +20,12 @@ pub(super) fn register(vm: &mut Vm) {
         "FindFirstFileA",
         crate::vm::stdcall_args(2),
         find_first_file_a,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
+        "FindFirstFileExA",
+        crate::vm::stdcall_args(6),
+        find_first_file_ex_a,
     );
     vm.register_import_stdcall(
         "KERNEL32.dll",
@@ -60,6 +66,17 @@ fn find_first_file_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     find_first_file_common(_vm, &guest_path, out_ptr, false)
 }
 
+fn find_first_file_ex_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (path_ptr, _info_level, out_ptr, _search_op, _filter, _flags) =
+        vm_args!(_vm, _stack_ptr; u32, u32, u32, u32, u32, u32);
+    if path_ptr == 0 || out_ptr == 0 {
+        _vm.set_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+    let guest_path = read_wide_or_utf16le_str!(_vm, path_ptr);
+    find_first_file_common(_vm, &guest_path, out_ptr, false)
+}
+
 fn find_first_file_ex_w(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     let (path_ptr, _info_level, out_ptr, _search_op, _filter, _flags) =
         vm_args!(_vm, _stack_ptr; u32, u32, u32, u32, u32, u32);
@@ -88,7 +105,7 @@ const MAX_PATH_LEN: usize = 260;
 fn find_first_file_common(vm: &mut Vm, guest_path: &str, out_ptr: u32, wide: bool) -> u32 {
     let host_path = vm.map_path(guest_path);
     let (dir, pattern) = split_search_path(&host_path);
-    let mut entries = collect_entries(&dir, &pattern);
+    let mut entries = collect_entries(vm, &dir, &pattern);
     if entries.is_empty() {
         vm.set_last_error(ERROR_FILE_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
@@ -151,8 +168,9 @@ fn split_search_path(path: &str) -> (PathBuf, String) {
     (dir, pattern)
 }
 
-fn collect_entries(dir: &Path, pattern: &str) -> Vec<FindEntry> {
+fn collect_entries(vm: &Vm, dir: &Path, pattern: &str) -> Vec<FindEntry> {
     let mut entries = Vec::new();
+    let mut seen = HashSet::new();
     let pattern = pattern.to_string();
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return entries;
@@ -165,24 +183,78 @@ fn collect_entries(dir: &Path, pattern: &str) -> Vec<FindEntry> {
         if !matches_pattern(&name, &pattern) {
             continue;
         }
+        let name_key = name.to_ascii_lowercase();
+        if seen.contains(&name_key) {
+            continue;
+        }
         let is_dir = meta.is_dir();
         let attributes = if is_dir {
             FILE_ATTRIBUTE_DIRECTORY
         } else {
             FILE_ATTRIBUTE_NORMAL
         };
-        let size = if is_dir { 0 } else { meta.len() };
-        let write_time = meta
-            .modified()
-            .ok()
-            .map(filetime_from_system_time)
-            .unwrap_or(0);
+        let host_path = entry.path();
+        let host_path_str = host_path.to_string_lossy().into_owned();
+        let size = if is_dir {
+            0
+        } else if let Some(data) = vm.virtual_files.get(&host_path_str) {
+            data.len() as u64
+        } else {
+            meta.len()
+        };
+        let write_time = vm
+            .file_times
+            .get(&host_path_str)
+            .map(|times| times.write)
+            .unwrap_or_else(|| {
+                meta.modified()
+                    .ok()
+                    .map(filetime_from_system_time)
+                    .unwrap_or(0)
+            });
         entries.push(FindEntry {
             name,
             attributes,
             size,
             write_time,
         });
+        seen.insert(name_key);
+    }
+    for (host_path, data) in vm.virtual_files.iter() {
+        let path = Path::new(host_path);
+        let parent = path.parent();
+        if parent != Some(dir) {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if !matches_pattern(name, &pattern) {
+            continue;
+        }
+        let name_key = name.to_ascii_lowercase();
+        if seen.contains(&name_key) {
+            continue;
+        }
+        let is_dir = path.is_dir();
+        let attributes = if is_dir {
+            FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            FILE_ATTRIBUTE_NORMAL
+        };
+        let size = if is_dir { 0 } else { data.len() as u64 };
+        let write_time = vm
+            .file_times
+            .get(host_path)
+            .map(|times| times.write)
+            .unwrap_or(0);
+        entries.push(FindEntry {
+            name: name.to_string(),
+            attributes,
+            size,
+            write_time,
+        });
+        seen.insert(name_key);
     }
     entries
 }

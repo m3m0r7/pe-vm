@@ -1,5 +1,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use libc::{localtime_r, tm, time_t};
+
 use crate::vm::Vm;
 
 const WINDOWS_TICK: u64 = 10_000_000;
@@ -38,6 +41,42 @@ pub(crate) fn filetime_from_parts(parts: &SystemTimeParts) -> u64 {
         return 0;
     }
     (total_seconds as u64) * WINDOWS_TICK + (parts.millis as u64) * 10_000
+}
+
+pub(crate) fn filetime_add_seconds(ticks: u64, offset_secs: i32) -> u64 {
+    if offset_secs == 0 {
+        return ticks;
+    }
+    let delta = offset_secs as i64 * WINDOWS_TICK as i64;
+    let adjusted = ticks as i64 + delta;
+    if adjusted <= 0 {
+        0
+    } else {
+        adjusted as u64
+    }
+}
+
+pub(crate) fn local_utc_offset_seconds_from_filetime(ticks: u64) -> i32 {
+    let total_seconds = (ticks / WINDOWS_TICK) as i64;
+    let unix_seconds = total_seconds - SEC_TO_UNIX_EPOCH as i64;
+    local_utc_offset_seconds(unix_seconds)
+}
+
+#[cfg(unix)]
+fn local_utc_offset_seconds(unix_seconds: i64) -> i32 {
+    unsafe {
+        let t = unix_seconds as time_t;
+        let mut out: tm = std::mem::zeroed();
+        if localtime_r(&t, &mut out).is_null() {
+            return 0;
+        }
+        out.tm_gmtoff as i32
+    }
+}
+
+#[cfg(not(unix))]
+fn local_utc_offset_seconds(_unix_seconds: i64) -> i32 {
+    0
 }
 
 pub(crate) fn parts_from_filetime(ticks: u64) -> SystemTimeParts {

@@ -2,7 +2,6 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use crate::vm::Vm;
-use crate::vm_args;
 
 pub(super) fn register(vm: &mut Vm) {
     vm.register_import_stdcall(

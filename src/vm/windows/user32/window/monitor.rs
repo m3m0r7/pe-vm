@@ -1,6 +1,5 @@
 use crate::vm::windows::user32::DLL_NAME;
 use crate::vm::Vm;
-use crate::vm_args;
 
 use super::constants::DUMMY_HMONITOR;
 use super::helpers::write_rect;

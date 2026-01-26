@@ -6,11 +6,14 @@ use super::super::super::constants::{
     VT_ARRAY, VT_BSTR, VT_BYREF, VT_NULL, VT_USERDEFINED, VT_VARIANT,
 };
 
-use super::variants::{alloc_out_arg, default_arg_for_vt, is_out_only, read_variant_arg};
+use super::variants::{
+    alloc_out_arg, default_arg_for_vt, free_invoke_allocs, is_out_only, read_variant_arg,
+};
 
 pub(super) struct InvokeValues {
     pub(super) values: Vec<Value>,
     pub(super) out_params: Vec<ComOutParam>,
+    pub(super) owned_allocs: Vec<ComOutParam>,
     pub(super) retval_param: Option<(usize, u16)>,
 }
 
@@ -46,8 +49,16 @@ pub(super) fn build_invoke_values(
 
     let mut values = Vec::with_capacity(func.params.len() + 1);
     let mut out_params = Vec::new();
+    let mut owned_allocs = Vec::new();
     let provided = arg_count.min(input_count);
     let mut retval_param: Option<(usize, u16)> = None;
+
+    macro_rules! bail {
+        ($code:expr) => {{
+            free_invoke_allocs(vm, &owned_allocs);
+            return Err($code);
+        }};
+    }
     for (index, param) in func.params.iter().enumerate() {
         let flags = param.flags;
         let is_retval = (flags & PARAMFLAG_FRETVAL) != 0;
@@ -67,8 +78,14 @@ pub(super) fn build_invoke_values(
             if out_only {
                 let value = match alloc_out_arg(vm, param.vt) {
                     Ok(value) => value,
-                    Err(_) => return Err(DISP_E_TYPEMISMATCH),
+                    Err(_) => bail!(DISP_E_TYPEMISMATCH),
                 };
+                owned_allocs.push(ComOutParam {
+                    index,
+                    vt: param.vt,
+                    flags,
+                    ptr: value,
+                });
                 if is_retval && retval_param.is_none() {
                     retval_param = Some((index, param.vt));
                 }
@@ -97,7 +114,7 @@ pub(super) fn build_invoke_values(
                         if arg_err != 0 {
                             let _ = vm.write_u32(arg_err, arg_index as u32);
                         }
-                        return Err(DISP_E_TYPEMISMATCH);
+                        bail!(DISP_E_TYPEMISMATCH);
                     }
                 };
                 values.push(Value::U32(value));
@@ -116,8 +133,14 @@ pub(super) fn build_invoke_values(
             }
             let value = match alloc_out_arg(vm, param.vt) {
                 Ok(value) => value,
-                Err(_) => return Err(DISP_E_TYPEMISMATCH),
+                Err(_) => bail!(DISP_E_TYPEMISMATCH),
             };
+            owned_allocs.push(ComOutParam {
+                index,
+                vt: param.vt,
+                flags,
+                ptr: value,
+            });
             if is_retval && retval_param.is_none() {
                 retval_param = Some((index, param.vt));
             }
@@ -135,8 +158,14 @@ pub(super) fn build_invoke_values(
         let Some(position) = input_positions[index] else {
             let value = match alloc_out_arg(vm, param.vt) {
                 Ok(value) => value,
-                Err(_) => return Err(DISP_E_TYPEMISMATCH),
+                Err(_) => bail!(DISP_E_TYPEMISMATCH),
             };
+            owned_allocs.push(ComOutParam {
+                index,
+                vt: param.vt,
+                flags,
+                ptr: value,
+            });
             if is_retval && retval_param.is_none() {
                 retval_param = Some((index, param.vt));
             }
@@ -154,8 +183,16 @@ pub(super) fn build_invoke_values(
         if position >= provided {
             let value = match default_arg_for_vt(vm, param.vt) {
                 Ok(value) => value,
-                Err(_) => return Err(DISP_E_TYPEMISMATCH),
+                Err(_) => bail!(DISP_E_TYPEMISMATCH),
             };
+            if value != 0 {
+                owned_allocs.push(ComOutParam {
+                    index,
+                    vt: param.vt,
+                    flags,
+                    ptr: value,
+                });
+            }
             values.push(Value::U32(value));
             if record_out {
                 out_params.push(ComOutParam {
@@ -175,7 +212,7 @@ pub(super) fn build_invoke_values(
                 if arg_err != 0 {
                     let _ = vm.write_u32(arg_err, arg_index as u32);
                 }
-                return Err(DISP_E_TYPEMISMATCH);
+                bail!(DISP_E_TYPEMISMATCH);
             }
         };
         values.push(Value::U32(value));
@@ -192,6 +229,7 @@ pub(super) fn build_invoke_values(
     Ok(InvokeValues {
         values,
         out_params,
+        owned_allocs,
         retval_param,
     })
 }

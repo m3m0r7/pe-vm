@@ -2,8 +2,8 @@
 
 mod activex;
 mod helpers;
-mod instance;
-mod loader;
+pub(crate) mod instance;
+pub(crate) mod loader;
 mod scan;
 
 use super::{ComObject, DispatchHandle, DispatchTable};

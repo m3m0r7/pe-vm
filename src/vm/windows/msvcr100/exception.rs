@@ -6,10 +6,14 @@ use crate::vm::Vm;
 const DLL: &str = "MSVCR100.dll";
 
 // Exception handling
-define_stub_fn!(DLL, cxx_throw_exception, 0);
+fn cxx_throw_exception(_vm: &mut Vm, _sp: u32) -> u32 {
+    0
+}
 define_stub_fn!(DLL, cxx_frame_handler, 0);
 define_stub_fn!(DLL, cxx_frame_handler2, 0);
-define_stub_fn!(DLL, cxx_frame_handler3, 0);
+fn cxx_frame_handler3(_vm: &mut Vm, _sp: u32) -> u32 {
+    0
+}
 define_stub_fn!(DLL, cxx_call_unwind_dtor, 0);
 define_stub_fn!(DLL, cxx_call_unwind_del_dtor, 0);
 define_stub_fn!(DLL, cxx_call_unwind_std_del_dtor, 0);
@@ -23,7 +27,9 @@ define_stub_fn!(DLL, cxx_unregister_exception_object, 0);
 define_stub_fn!(DLL, destruct_exception_object, 0);
 define_stub_fn!(DLL, is_exception_object_to_be_destroyed, 0);
 define_stub_fn!(DLL, frame_unwind_filter, 0);
-define_stub_fn!(DLL, xcpt_filter, 0);
+fn xcpt_filter(_vm: &mut Vm, _sp: u32) -> u32 {
+    0
+}
 define_stub_fn!(DLL, cpp_xcpt_filter, 0);
 define_stub_fn!(DLL, eh_prolog, 0);
 define_stub_fn!(DLL, create_frame_info, 0);
@@ -65,6 +71,10 @@ define_stub_fn!(DLL, type_info_eq, 0);
 define_stub_fn!(DLL, type_info_ne, 0);
 define_stub_fn!(DLL, type_info_before, 0);
 define_stub_fn!(DLL, uncaught_exception, 0);
+
+fn terminate_impl(_vm: &mut Vm, _sp: u32) -> u32 {
+    0
+}
 
 // Concurrency exception classes
 define_stub_fn!(DLL, bad_target_ctor, 0);
@@ -213,6 +223,7 @@ pub fn register(vm: &mut Vm) {
     vm.register_import(DLL, "??8type_info@@QBE_NABV0@@Z", type_info_eq);
     vm.register_import(DLL, "??9type_info@@QBE_NABV0@@Z", type_info_ne);
     vm.register_import(DLL, "?before@type_info@@QBEHABV1@@Z", type_info_before);
+    vm.register_import(DLL, "?terminate@@YAXXZ", terminate_impl);
     vm.register_import(
         DLL,
         "?_Name_base@type_info@@CAPBDPBV1@PAU__type_info_node@@@Z",

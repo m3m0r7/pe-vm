@@ -1,4 +1,5 @@
 use crate::vm::VmError;
+use std::collections::HashMap;
 
 use super::super::constants::{
     PARAMFLAG_FOUT, PARAMFLAG_FRETVAL, VT_BSTR, VT_I1, VT_I4, VT_INT, VT_UI1, VT_UI4, VT_UINT,
@@ -90,6 +91,15 @@ pub(super) fn parse_msft(data: &[u8]) -> Result<TypeLib, VmError> {
         );
     }
     let type_descs = read_typdesc_table(&reader, &segdir)?;
+    let names = match read_name_table(&reader, &segdir) {
+        Ok(map) => map,
+        Err(err) => {
+            if std::env::var("PE_VM_TRACE_COM").is_ok() {
+                eprintln!("[pe_vm] typelib name table parse failed: {err}");
+            }
+            HashMap::new()
+        }
+    };
 
     let mut aliases = vec![None; nrtypeinfos];
     for (index, slot) in aliases.iter_mut().enumerate() {
@@ -113,7 +123,8 @@ pub(super) fn parse_msft(data: &[u8]) -> Result<TypeLib, VmError> {
             + index
                 .checked_mul(TYPEINFO_SIZE)
                 .ok_or(VmError::InvalidConfig("typeinfo offset overflow"))?;
-        let typeinfo = parse_typeinfo(&reader, &segdir, &type_descs, &aliases, entry_offset)?;
+        let typeinfo =
+            parse_typeinfo(&reader, &segdir, &type_descs, &aliases, &names, entry_offset)?;
         typeinfos.push(typeinfo);
     }
     let guid = read_guid(&reader, &segdir, posguid).unwrap_or([0u8; 16]);
@@ -125,6 +136,7 @@ fn parse_typeinfo(
     segdir: &SegDir,
     type_descs: &[TypeDescEntry],
     aliases: &[Option<u16>],
+    names: &HashMap<i32, String>,
     offset: usize,
 ) -> Result<TypeInfoData, VmError> {
     let typekind = reader.read_u32(offset)?;
@@ -132,6 +144,7 @@ fn parse_typeinfo(
     let c_element = reader.read_u32(offset + 0x18)?;
     let posguid = reader.read_i32(offset + 0x2C)?;
     let flags = reader.read_u32(offset + 0x30)?;
+    let name_offset = reader.read_i32(offset + 0x34)?;
     let c_funcs = (c_element & 0xFFFF) as u16;
     let c_vars = (c_element >> 16) as u16;
     let (c_impl_types, cb_size_vft) = (
@@ -147,12 +160,15 @@ fn parse_typeinfo(
             c_vars,
             type_descs,
             aliases,
+            names,
         )?
     } else {
         Vec::new()
     };
+    let name = lookup_name(names, name_offset);
     Ok(TypeInfoData {
         guid,
+        name,
         typekind: typekind & 0xF,
         c_funcs,
         c_vars,
@@ -167,13 +183,15 @@ fn parse_funcs(
     reader: &Reader,
     offset: usize,
     c_funcs: u16,
-    _c_vars: u16,
+    c_vars: u16,
     type_descs: &[TypeDescEntry],
     aliases: &[Option<u16>],
+    names: &HashMap<i32, String>,
 ) -> Result<Vec<FuncDesc>, VmError> {
     let infolen = reader.read_u32(offset)? as usize;
     let mut recoffset = offset + 4;
-    let mut funcs = Vec::with_capacity(c_funcs as usize);
+    let mut funcs: Vec<FuncDesc> = Vec::with_capacity(c_funcs as usize);
+    let mut last_name: Option<String> = None;
     for i in 0..c_funcs as usize {
         let info = reader.read_u32(recoffset)?;
         let reclength = (info & 0xFFFF) as usize;
@@ -189,6 +207,11 @@ fn parse_funcs(
             .and_then(|value| value.checked_add((i + 1) * 4))
             .ok_or(VmError::InvalidConfig("typelib memid overflow"))?;
         let memid = reader.read_u32(memid_offset)?;
+        let name_offset = offset
+            .checked_add(infolen)
+            .and_then(|value| value.checked_add((c_funcs as usize + c_vars as usize + i + 1) * 4))
+            .ok_or(VmError::InvalidConfig("typelib name offset overflow"))?;
+        let name_offset = reader.read_i32(name_offset)?;
 
         let invkind = ((fkccic >> 3) & 0xF) as u16;
         let callconv = ((fkccic >> 8) & 0xF) as u16;
@@ -242,8 +265,21 @@ fn parse_funcs(
             params.push(ParamDesc { vt, flags });
         }
 
+        let mut name = lookup_name(names, name_offset);
+        if name.is_none() && name_offset == -1 {
+            if let Some(prev) = funcs.last() {
+                if is_propgetput(prev.invkind) && is_propgetput(invkind) {
+                    name = prev.name.clone();
+                }
+            } else {
+                name = last_name.clone();
+            }
+        }
+        last_name = name.clone();
+
         funcs.push(FuncDesc {
             memid,
+            name,
             invkind,
             callconv,
             vtable_offset: vtable_offset & !1,
@@ -255,6 +291,49 @@ fn parse_funcs(
             .ok_or(VmError::InvalidConfig("typelib record overflow"))?;
     }
     Ok(funcs)
+}
+
+fn read_name_table(reader: &Reader, segdir: &SegDir) -> Result<HashMap<i32, String>, VmError> {
+    let mut out = HashMap::new();
+    if segdir.name_tab.offset == 0xFFFF_FFFF || segdir.name_tab.length == 0 {
+        return Ok(out);
+    }
+    let mut offset = 0usize;
+    while offset < segdir.name_tab.length as usize {
+        let base = segdir.name_tab.offset as usize + offset;
+        let namelen = reader.read_u32(base + 8)?;
+        let name_len = (namelen & 0xFF) as usize;
+        let mut record_len = name_len + 12;
+        if !record_len.is_multiple_of(4) {
+            record_len = (record_len + 4) & !3;
+        }
+        if record_len < 8 {
+            record_len = 8;
+        }
+        let mut bytes = Vec::with_capacity(name_len);
+        for idx in 0..name_len {
+            bytes.push(reader.read_u8(base + 12 + idx)?);
+        }
+        if !bytes.is_empty() {
+            let name = String::from_utf8_lossy(&bytes).to_string();
+            out.insert(offset as i32, name);
+        }
+        offset = offset
+            .checked_add(record_len)
+            .ok_or(VmError::InvalidConfig("typelib name table overflow"))?;
+    }
+    Ok(out)
+}
+
+fn lookup_name(names: &HashMap<i32, String>, offset: i32) -> Option<String> {
+    if offset < 0 {
+        return None;
+    }
+    names.get(&offset).cloned()
+}
+
+fn is_propgetput(invkind: u16) -> bool {
+    matches!(invkind, 2 | 4 | 8)
 }
 
 fn resolve_vartype_basic(data_type: i32, type_descs: &[TypeDescEntry]) -> Result<u16, VmError> {
@@ -379,9 +458,9 @@ fn guess_guid_tab(reader: &Reader, segdir_offset: usize, posguid: i32) -> Option
     if posguid < 0 {
         return None;
     }
-    let entry_size = 8usize;
+    let entry_size = 16usize;
     let mut best: Option<(SegEntry, usize)> = None;
-    for idx in 0..12usize {
+    for idx in 0..15usize {
         let base = segdir_offset + idx * entry_size;
         let seg_offset = reader.read_u32(base).ok()?;
         let seg_length = reader.read_u32(base + 4).ok()?;
@@ -423,9 +502,9 @@ fn guess_typdesc_tab(
     segdir_offset: usize,
     guid_tab: &SegEntry,
 ) -> Option<SegEntry> {
-    let entry_size = 8usize;
+    let entry_size = 16usize;
     let mut best: Option<(SegEntry, f32)> = None;
-    for idx in 0..12usize {
+    for idx in 0..15usize {
         let base = segdir_offset + idx * entry_size;
         let seg_offset = reader.read_u32(base).ok()?;
         let seg_length = reader.read_u32(base + 4).ok()?;

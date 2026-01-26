@@ -31,3 +31,53 @@ pub(super) fn remove_handle(handle_id: u32) -> bool {
     let mut guard = store().lock().expect("wininet store");
     guard.handles.remove(&handle_id).is_some()
 }
+
+pub(super) fn update_cookies(host: &str, headers: &[(String, String)]) {
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return;
+    }
+    let mut updates = Vec::new();
+    for (key, value) in headers {
+        if !key.eq_ignore_ascii_case("set-cookie") {
+            continue;
+        }
+        let pair = value.split(';').next().unwrap_or("").trim();
+        let Some((name, val)) = pair.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        updates.push((name.to_string(), val.trim().to_string()));
+    }
+    if updates.is_empty() {
+        return;
+    }
+    let mut guard = store().lock().expect("wininet store");
+    let entry = guard.cookies.entry(host.clone()).or_default();
+    for (name, value) in updates {
+        entry.insert(name.clone(), value.clone());
+        if std::env::var("PE_VM_TRACE_NET").is_ok() || std::env::var("PE_VM_TRACE").is_ok() {
+            eprintln!("[pe_vm] WinInet Set-Cookie host={host} {name}={value}");
+        }
+    }
+}
+
+pub(super) fn cookie_header(host: &str) -> Option<String> {
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let guard = store().lock().expect("wininet store");
+    let cookies = guard.cookies.get(&host)?;
+    if cookies.is_empty() {
+        return None;
+    }
+    let mut pairs = Vec::with_capacity(cookies.len());
+    for (name, value) in cookies {
+        pairs.push(format!("{name}={value}"));
+    }
+    Some(pairs.join("; "))
+}

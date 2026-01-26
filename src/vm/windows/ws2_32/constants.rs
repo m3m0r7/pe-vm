@@ -6,6 +6,14 @@ pub(super) const AF_INET: u16 = 2;
 pub(super) const SOCK_STREAM: u32 = 1;
 pub(super) const SOCK_DGRAM: u32 = 2;
 
+// WSA event masks (from winsock2.h).
+pub(super) const FD_READ: u32 = 0x01;
+pub(super) const FD_WRITE: u32 = 0x02;
+pub(super) const _FD_OOB: u32 = 0x04;
+pub(super) const FD_ACCEPT: u32 = 0x08;
+pub(super) const FD_CONNECT: u32 = 0x10;
+pub(super) const FD_CLOSE: u32 = 0x20;
+
 pub(super) const WSAEINVAL: u32 = 10022;
 pub(super) const WSAEWOULDBLOCK: u32 = 10035;
 pub(super) const WSAENOTSOCK: u32 = 10038;

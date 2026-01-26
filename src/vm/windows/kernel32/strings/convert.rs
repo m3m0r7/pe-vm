@@ -1,5 +1,4 @@
 use crate::vm::Vm;
-use crate::vm_args;
 
 use encoding_rs::{SHIFT_JIS, UTF_8, WINDOWS_1252};
 

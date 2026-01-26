@@ -5,7 +5,6 @@ use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::vm::Vm;
-use crate::vm_args;
 
 use super::constants::{EVENT_HANDLE_BASE, SOCKET_HANDLE_BASE};
 
@@ -13,6 +12,7 @@ use super::constants::{EVENT_HANDLE_BASE, SOCKET_HANDLE_BASE};
 struct SocketStore {
     next_socket: u32,
     sockets: HashMap<u32, SocketInfo>,
+    #[allow(dead_code)]
     next_event: u32,
     last_error: u32,
 }
@@ -27,6 +27,9 @@ pub(super) enum SocketState {
 
 pub(super) struct SocketInfo {
     pub(super) state: SocketState,
+    pub(super) event_handle: Option<u32>,
+    pub(super) event_mask: u32,
+    pub(super) pending_events: u32,
 }
 
 fn store() -> &'static Mutex<SocketStore> {
@@ -57,7 +60,15 @@ pub(super) fn close_socket(handle: u32) -> bool {
 
 pub(super) fn register_socket(handle: u32, state: SocketState) {
     let mut guard = store().lock().expect("ws2_32 store");
-    guard.sockets.insert(handle, SocketInfo { state });
+    guard.sockets.insert(
+        handle,
+        SocketInfo {
+            state,
+            event_handle: None,
+            event_mask: 0,
+            pending_events: 0,
+        },
+    );
 }
 
 pub(super) fn socket_state(handle: u32) -> Option<SocketState> {
@@ -74,6 +85,7 @@ where
     Some(f(info))
 }
 
+#[allow(dead_code)]
 pub(super) fn alloc_event() -> u32 {
     let mut guard = store().lock().expect("ws2_32 store");
     if guard.next_event == 0 {
@@ -82,6 +94,46 @@ pub(super) fn alloc_event() -> u32 {
     let handle = guard.next_event;
     guard.next_event = guard.next_event.wrapping_add(1);
     handle
+}
+
+pub(super) fn set_socket_event(handle: u32, event_handle: u32, mask: u32) -> bool {
+    let mut guard = store().lock().expect("ws2_32 store");
+    let info = match guard.sockets.get_mut(&handle) {
+        Some(info) => info,
+        None => return false,
+    };
+    info.event_handle = if event_handle == 0 {
+        None
+    } else {
+        Some(event_handle)
+    };
+    info.event_mask = mask;
+    info.pending_events = 0;
+    true
+}
+
+pub(super) fn push_socket_events(handle: u32, events: u32) -> Option<u32> {
+    let mut guard = store().lock().expect("ws2_32 store");
+    let info = guard.sockets.get_mut(&handle)?;
+    let event_handle = info.event_handle?;
+    if info.event_mask == 0 {
+        return None;
+    }
+    let matched = events & info.event_mask;
+    if matched == 0 {
+        return None;
+    }
+    info.pending_events |= matched;
+    Some(event_handle)
+}
+
+pub(super) fn take_socket_events(handle: u32) -> Option<(u32, u32)> {
+    let mut guard = store().lock().expect("ws2_32 store");
+    let info = guard.sockets.get_mut(&handle)?;
+    let event_handle = info.event_handle?;
+    let pending = info.pending_events;
+    info.pending_events = 0;
+    Some((event_handle, pending))
 }
 
 pub(super) fn set_last_error(code: u32) {

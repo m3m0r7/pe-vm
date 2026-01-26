@@ -1,29 +1,46 @@
 //! BSTR helpers.
 
 use crate::vm::{Os, Vm, VmError};
-use crate::vm_args;
 use encoding_rs::{SHIFT_JIS, UTF_8};
 
 // Allocate a BSTR from UTF-16 units.
 pub(crate) fn alloc_bstr_from_utf16(vm: &mut Vm, utf16: &[u16]) -> Result<u32, VmError> {
     let byte_len = (utf16.len() * 2) as u32;
-    let mut buf = Vec::with_capacity(4 + utf16.len() * 2 + 2);
-    buf.extend_from_slice(&byte_len.to_le_bytes());
-    for unit in utf16 {
-        buf.extend_from_slice(&unit.to_le_bytes());
+    let total = 4usize
+        .checked_add(byte_len as usize)
+        .and_then(|value| value.checked_add(2))
+        .ok_or(VmError::OutOfMemory)?;
+    let base = vm.heap_alloc(total);
+    if base == 0 {
+        return Err(VmError::OutOfMemory);
     }
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    let base = vm.alloc_bytes(&buf, 4)?;
+    vm.write_u32(base, byte_len)?;
+    let mut cursor = base + 4;
+    for unit in utf16 {
+        vm.write_u16(cursor, *unit)?;
+        cursor += 2;
+    }
+    vm.write_u16(cursor, 0)?;
     Ok(base + 4)
 }
 
 fn alloc_bstr_from_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<u32, VmError> {
     let byte_len = bytes.len() as u32;
-    let mut buf = Vec::with_capacity(4 + bytes.len() + 2);
-    buf.extend_from_slice(&byte_len.to_le_bytes());
-    buf.extend_from_slice(bytes);
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    let base = vm.alloc_bytes(&buf, 4)?;
+    let total = 4usize
+        .checked_add(bytes.len())
+        .and_then(|value| value.checked_add(2))
+        .ok_or(VmError::OutOfMemory)?;
+    let base = vm.heap_alloc(total);
+    if base == 0 {
+        return Err(VmError::OutOfMemory);
+    }
+    vm.write_u32(base, byte_len)?;
+    let mut cursor = base + 4;
+    for byte in bytes {
+        vm.write_u8(cursor, *byte)?;
+        cursor = cursor.wrapping_add(1);
+    }
+    vm.write_u16(cursor, 0)?;
     Ok(base + 4)
 }
 
@@ -49,13 +66,13 @@ pub(crate) fn read_bstr(vm: &Vm, ptr: u32) -> Result<String, VmError> {
     for i in 0..byte_len {
         bytes.push(vm.read_u8(ptr + i as u32)?);
     }
-    if byte_len % 2 == 0 && looks_like_utf16_le(&bytes) {
+    if byte_len.is_multiple_of(2) && looks_like_utf16_le(&bytes) {
         return Ok(decode_utf16_le(&bytes));
     }
     if is_probably_ascii(&bytes) {
         return Ok(decode_ansi(vm, &bytes));
     }
-    if byte_len % 2 == 0 {
+    if byte_len.is_multiple_of(2) {
         return Ok(decode_utf16_le(&bytes));
     }
     Ok(decode_ansi(vm, &bytes))
@@ -171,6 +188,12 @@ pub(super) fn sys_alloc_string_byte_len(vm: &mut Vm, stack_ptr: u32) -> u32 {
 
 // SysFreeString(wstr)
 pub(super) fn sys_free_string(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (ptr,) = vm_args!(_vm, _stack_ptr; u32);
+    if ptr < 4 {
+        return 0;
+    }
+    let base = ptr - 4;
+    let _ = _vm.heap_free(base);
     0
 }
 

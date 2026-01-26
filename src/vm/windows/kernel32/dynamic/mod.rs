@@ -23,3 +23,7 @@ pub fn register(vm: &mut Vm) {
     version::register(vm);
     fileinfo::register(vm);
 }
+
+pub(crate) fn advance_tick_count(ms: u64) {
+    time::advance_tick_count(ms);
+}

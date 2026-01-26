@@ -2,7 +2,6 @@
 
 use crate::vm::windows::kernel32::DLL_NAME;
 use crate::vm::Vm;
-use crate::vm_args;
 
 pub fn register(vm: &mut Vm) {
     vm.register_import_stdcall(
@@ -16,6 +15,12 @@ pub fn register(vm: &mut Vm) {
         "SetEnvironmentVariableA",
         crate::vm::stdcall_args(2),
         set_environment_variable_a,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "SetEnvironmentVariableW",
+        crate::vm::stdcall_args(2),
+        set_environment_variable_w,
     );
     vm.register_import_stdcall(
         DLL_NAME,
@@ -94,6 +99,21 @@ fn set_environment_variable_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     1
 }
 
+fn set_environment_variable_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (name_ptr, value_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    if name_ptr == 0 {
+        return 0;
+    }
+    let name = read_wide_or_utf16le_str!(vm, name_ptr);
+    if value_ptr == 0 {
+        vm.set_env_entry(name, None);
+        return 1;
+    }
+    let value = read_wide_or_utf16le_str!(vm, value_ptr);
+    vm.set_env_entry(name, Some(value));
+    1
+}
+
 fn expand_environment_strings_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (src_ptr, dst_ptr, dst_len) = vm_args!(vm, stack_ptr; u32, u32, usize);
     if src_ptr == 0 {
@@ -128,11 +148,19 @@ fn get_environment_strings_a(vm: &mut Vm, _stack_ptr: u32) -> u32 {
     vm.alloc_bytes(&strings, 1).unwrap_or(0)
 }
 
-fn free_environment_strings_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+fn free_environment_strings_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (ptr,) = vm_args!(vm, stack_ptr; u32);
+    if ptr != 0 {
+        let _ = vm.heap_free(ptr);
+    }
     1
 }
 
-fn free_environment_strings_w(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+fn free_environment_strings_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (ptr,) = vm_args!(vm, stack_ptr; u32);
+    if ptr != 0 {
+        let _ = vm.heap_free(ptr);
+    }
     1
 }
 
@@ -177,7 +205,6 @@ fn expand_env(vm: &Vm, input: &str) -> String {
 mod tests {
     use super::*;
     use crate::vm::{Architecture, VmConfig};
-    use crate::vm_set_args;
     use std::collections::BTreeMap;
 
     fn create_test_vm() -> Vm {

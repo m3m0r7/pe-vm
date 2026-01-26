@@ -4,8 +4,42 @@ use crate::vm::Vm;
 
 const DLL: &str = "MSVCR100.dll";
 
+fn resetstkoflw_impl(_vm: &mut Vm, _sp: u32) -> u32 {
+    1
+}
+
+fn crt_get_show_window_mode_impl(_vm: &mut Vm, _sp: u32) -> u32 {
+    1
+}
+
+fn crt_debugger_hook_impl(_vm: &mut Vm, _sp: u32) -> u32 {
+    0
+}
+
+fn except_handler4_common_impl(_vm: &mut Vm, _sp: u32) -> u32 {
+    0
+}
+
+fn crt_set_unhandled_exception_filter_impl(_vm: &mut Vm, _sp: u32) -> u32 {
+    0
+}
+
+fn crt_initialize_critical_section_ex_impl(_vm: &mut Vm, _sp: u32) -> u32 {
+    1
+}
+
+fn crt_unhandled_exception_impl(_vm: &mut Vm, _sp: u32) -> u32 {
+    0
+}
+
+fn crt_terminate_process_impl(_vm: &mut Vm, _sp: u32) -> u32 {
+    0
+}
+
 // CRT initialization
-define_stub_fn!(DLL, dllonexit_impl, 0);
+fn dllonexit_impl(_vm: &mut Vm, _sp: u32) -> u32 {
+    0
+}
 define_stub_fn!(DLL, encode_pointer, 0);
 define_stub_fn!(DLL, decode_pointer, 0);
 define_stub_fn!(DLL, encoded_null, 0);
@@ -32,6 +66,21 @@ define_stub_fn!(DLL, raise_impl, 0);
 pub fn register(vm: &mut Vm) {
     // CRT initialization
     vm.register_import(DLL, "__dllonexit", dllonexit_impl);
+    vm.register_import(DLL, "_resetstkoflw", resetstkoflw_impl);
+    vm.register_import(
+        DLL,
+        "__crtSetUnhandledExceptionFilter",
+        crt_set_unhandled_exception_filter_impl,
+    );
+    vm.register_import(
+        DLL,
+        "__crtInitializeCriticalSectionEx",
+        crt_initialize_critical_section_ex_impl,
+    );
+    vm.register_import(DLL, "__crtGetShowWindowMode", crt_get_show_window_mode_impl);
+    vm.register_import(DLL, "__crtUnhandledException", crt_unhandled_exception_impl);
+    vm.register_import(DLL, "__crtTerminateProcess", crt_terminate_process_impl);
+    vm.register_import(DLL, "_crt_debugger_hook", crt_debugger_hook_impl);
     vm.register_import(DLL, "_encoded_null", encoded_null);
     vm.register_import(DLL, "_encode_pointer", encode_pointer);
     vm.register_import(DLL, "_decode_pointer", decode_pointer);
@@ -47,6 +96,7 @@ pub fn register(vm: &mut Vm) {
     vm.register_import(DLL, "_except_handler2", except_handler2);
     vm.register_import(DLL, "_except_handler3", except_handler3);
     vm.register_import(DLL, "_except_handler4", except_handler4);
+    vm.register_import(DLL, "_except_handler4_common", except_handler4_common_impl);
     vm.register_import(DLL, "__security_error_handler", security_error_handler);
     vm.register_import(DLL, "__security_init_cookie", security_init_cookie);
     vm.register_import(DLL, "_CrtDbgReportV", crt_dbg_report_v);

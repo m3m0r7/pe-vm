@@ -3,7 +3,6 @@
 use crate::pe::{ResourceData, ResourceId, ResourceNode};
 use crate::vm::windows::kernel32::DLL_NAME;
 use crate::vm::Vm;
-use crate::vm_args;
 
 pub fn register(vm: &mut Vm) {
     vm.register_import_stdcall(
@@ -41,6 +40,12 @@ pub fn register(vm: &mut Vm) {
         "LoadLibraryA",
         crate::vm::stdcall_args(1),
         load_library_a,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "LoadLibraryW",
+        crate::vm::stdcall_args(1),
+        load_library_w,
     );
     vm.register_import_stdcall(
         DLL_NAME,
@@ -174,7 +179,8 @@ fn get_module_file_name_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
             }
         })
         .or_else(|| vm.image_path())
-        .unwrap_or("C:\\pe_vm\\module.dll");
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| vm.default_module_path());
     if std::env::var("PE_VM_TRACE").is_ok() {
         eprintln!("[pe_vm] GetModuleFileNameA: {path}");
     }
@@ -203,7 +209,8 @@ fn get_module_file_name_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
             }
         })
         .or_else(|| vm.image_path())
-        .unwrap_or("C:\\pe_vm\\module.dll");
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| vm.default_module_path());
     if std::env::var("PE_VM_TRACE").is_ok() {
         eprintln!("[pe_vm] GetModuleFileNameW: {path}");
     }
@@ -224,6 +231,21 @@ fn load_library_a(vm: &mut Vm, _stack_ptr: u32) -> u32 {
     if path.is_empty() {
         return 0;
     }
+    if std::env::var("PE_VM_TRACE_IMPORTS").is_ok() || std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] LoadLibraryA: {path}");
+    }
+    vm.load_library(&path).unwrap_or(0)
+}
+
+fn load_library_w(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (path_ptr,) = vm_args!(vm, _stack_ptr; u32);
+    let path = read_wide_or_utf16le_str!(vm, path_ptr);
+    if path.is_empty() {
+        return 0;
+    }
+    if std::env::var("PE_VM_TRACE_IMPORTS").is_ok() || std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] LoadLibraryW: {path}");
+    }
     vm.load_library(&path).unwrap_or(0)
 }
 
@@ -233,6 +255,9 @@ fn load_library_ex_a(vm: &mut Vm, _stack_ptr: u32) -> u32 {
     if path.is_empty() {
         return 0;
     }
+    if std::env::var("PE_VM_TRACE_IMPORTS").is_ok() || std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] LoadLibraryExA: {path}");
+    }
     vm.load_library(&path).unwrap_or(0)
 }
 
@@ -241,6 +266,9 @@ fn load_library_ex_w(vm: &mut Vm, _stack_ptr: u32) -> u32 {
     let path = read_wide_or_utf16le_str!(vm, path_ptr);
     if path.is_empty() {
         return 0;
+    }
+    if std::env::var("PE_VM_TRACE_IMPORTS").is_ok() || std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] LoadLibraryExW: {path}");
     }
     vm.load_library(&path).unwrap_or(0)
 }
@@ -283,12 +311,32 @@ fn disable_thread_library_calls(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
 }
 
 fn get_command_line_a(vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    let line = "pe_vm.exe\0";
-    vm.alloc_bytes(line.as_bytes(), 1).unwrap_or(0)
+    let line = vm
+        .env_value("PE_VM_COMMAND_LINE")
+        .or_else(|| vm.env_value("PE_VM_CMDLINE"))
+        .map(|value| value.to_string())
+        .or_else(|| std::env::var("PE_VM_COMMAND_LINE").ok())
+        .or_else(|| std::env::var("PE_VM_CMDLINE").ok())
+        .unwrap_or_else(|| "pe_vm.exe".to_string());
+    if std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] GetCommandLineA: {line}");
+    }
+    let mut bytes = line.into_bytes();
+    bytes.push(0);
+    vm.alloc_bytes(&bytes, 1).unwrap_or(0)
 }
 
 fn get_command_line_w(vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    let line = "pe_vm.exe";
+    let line = vm
+        .env_value("PE_VM_COMMAND_LINE")
+        .or_else(|| vm.env_value("PE_VM_CMDLINE"))
+        .map(|value| value.to_string())
+        .or_else(|| std::env::var("PE_VM_COMMAND_LINE").ok())
+        .or_else(|| std::env::var("PE_VM_CMDLINE").ok())
+        .unwrap_or_else(|| "pe_vm.exe".to_string());
+    if std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] GetCommandLineW: {line}");
+    }
     let mut utf16: Vec<u16> = line.encode_utf16().collect();
     utf16.push(0);
     let mut bytes = Vec::with_capacity(utf16.len() * 2);

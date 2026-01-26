@@ -1,5 +1,4 @@
 use crate::vm::Vm;
-use crate::vm_args;
 
 use super::helpers::{read_bytes, read_w_len};
 

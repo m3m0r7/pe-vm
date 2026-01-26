@@ -2,8 +2,8 @@
 
 mod args;
 mod dispatch;
-mod object;
-mod runtime;
+pub(crate) mod object;
+pub(crate) mod runtime;
 
 pub use args::{ComArg, ComValue};
 pub use dispatch::{DispatchHandle, DispatchTable};

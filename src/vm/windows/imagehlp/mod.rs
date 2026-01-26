@@ -2,10 +2,31 @@
 
 pub const DLL_NAME: &str = "imagehlp.dll";
 
-use crate::define_stub_fn;
 use crate::vm::Vm;
 
-define_stub_fn!(DLL_NAME, make_sure_directory_path_exists, 1);
+fn make_sure_directory_path_exists(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (path_ptr,) = vm_args!(vm, stack_ptr; u32);
+    if path_ptr == 0 {
+        return 0;
+    }
+    let path = read_wide_or_utf16le_str!(vm, path_ptr);
+    if path.is_empty() {
+        return 0;
+    }
+    let host_path = vm.map_path(&path);
+    let host_path = host_path.as_str();
+    let target = if host_path.ends_with(['\\', '/']) {
+        std::path::Path::new(host_path)
+    } else {
+        std::path::Path::new(host_path)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(host_path))
+    };
+    if target.as_os_str().is_empty() {
+        return 0;
+    }
+    std::fs::create_dir_all(target).map(|_| 1).unwrap_or(0)
+}
 
 pub fn register(vm: &mut Vm) {
     vm.register_import_stdcall(
@@ -42,10 +63,9 @@ mod tests {
     }
 
     #[test]
-    fn test_make_sure_directory_path_exists_returns_true() {
+    fn test_make_sure_directory_path_exists_returns_false_on_null() {
         let mut vm = create_test_vm();
         let result = make_sure_directory_path_exists(&mut vm, 0);
-        // Returns TRUE (success)
-        assert_eq!(result, 1);
+        assert_eq!(result, 0);
     }
 }

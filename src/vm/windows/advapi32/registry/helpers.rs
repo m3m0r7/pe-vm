@@ -48,6 +48,36 @@ pub(super) fn resolve_registry_value<'a>(
         }
         return Some(value);
     }
+    if key.len() >= 4 && key[..4].eq_ignore_ascii_case("HKCR") {
+        let rest = key[4..].trim_start_matches('\\');
+        let mut candidates = Vec::new();
+        for prefix in ["HKCU\\Software\\Classes", "HKLM\\Software\\Classes"] {
+            let mapped = if rest.is_empty() {
+                prefix.to_string()
+            } else if rest.starts_with('@') {
+                format!("{prefix}{rest}")
+            } else {
+                format!("{prefix}\\{rest}")
+            };
+            candidates.push(mapped);
+        }
+        for candidate in candidates {
+            if let Ok(Some(value)) = registry.get(&candidate) {
+                if std::env::var("PE_VM_TRACE").is_ok() {
+                    eprintln!("[pe_vm] RegQueryValueEx hkcr: {key} -> {candidate}");
+                }
+                return Some(value);
+            }
+            if let Some(redirected) = redirect_wow6432_key(vm, &candidate) {
+                if let Ok(Some(value)) = registry.get(&redirected) {
+                    if std::env::var("PE_VM_TRACE").is_ok() {
+                        eprintln!("[pe_vm] RegQueryValueEx hkcr: {key} -> {redirected}");
+                    }
+                    return Some(value);
+                }
+            }
+        }
+    }
     let redirected = redirect_wow6432_key(vm, key)?;
     match registry.get(&redirected) {
         Ok(Some(value)) => {
@@ -222,16 +252,14 @@ mod tests {
     // WOW6432Node redirect tests
 
     fn create_x86_vm() -> Vm {
-        let config = VmConfig::from_default_settings()
-            .unwrap()
+        let config = VmConfig::new()
             .os(Os::Windows)
             .architecture(Architecture::X86);
         Vm::new(config).unwrap()
     }
 
     fn create_x64_vm() -> Vm {
-        let config = VmConfig::from_default_settings()
-            .unwrap()
+        let config = VmConfig::new()
             .os(Os::Windows)
             .architecture(Architecture::X86_64);
         Vm::new(config).unwrap()

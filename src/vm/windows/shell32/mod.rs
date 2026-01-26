@@ -2,14 +2,9 @@
 
 pub const DLL_NAME: &str = "SHELL32.dll";
 
-use crate::define_stub_fn;
 use crate::vm::Vm;
-use crate::vm_args;
 
-define_stub_fn!(DLL_NAME, shell_execute_a, 33);
-define_stub_fn!(DLL_NAME, shell_execute_ex_a, 1);
 define_stub_fn!(DLL_NAME, sh_browse_for_folder_a, 0);
-define_stub_fn!(DLL_NAME, sh_get_file_info_a, 0);
 
 // Register shell entry points that may be imported by GUI DLLs.
 pub fn register(vm: &mut Vm) {
@@ -45,15 +40,79 @@ pub fn register(vm: &mut Vm) {
     );
 }
 
+fn shell_execute_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_hwnd, verb_ptr, file_ptr, params_ptr, dir_ptr, show_cmd) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32, u32);
+    let verb = read_str_arg!(vm, verb_ptr);
+    let file = read_str_arg!(vm, file_ptr);
+    let params = read_str_arg!(vm, params_ptr);
+    let dir = read_str_arg!(vm, dir_ptr);
+    if std::env::var("PE_VM_TRACE").is_ok() || std::env::var("PE_VM_TRACE_DIALOG").is_ok() {
+        eprintln!(
+            "[pe_vm] ShellExecuteA verb={verb:?} file={file:?} params={params:?} dir={dir:?} show={show_cmd}"
+        );
+    }
+    // ShellExecuteA returns > 32 on success.
+    33
+}
+
+fn shell_execute_ex_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (info_ptr,) = vm_args!(vm, stack_ptr; u32);
+    if info_ptr == 0 {
+        return 1;
+    }
+    let cb_size = vm.read_u32(info_ptr).unwrap_or(0);
+    let verb_ptr = vm.read_u32(info_ptr.wrapping_add(0x0C)).unwrap_or(0);
+    let file_ptr = vm.read_u32(info_ptr.wrapping_add(0x10)).unwrap_or(0);
+    let params_ptr = vm.read_u32(info_ptr.wrapping_add(0x14)).unwrap_or(0);
+    let dir_ptr = vm.read_u32(info_ptr.wrapping_add(0x18)).unwrap_or(0);
+    let verb = read_str_arg!(vm, verb_ptr);
+    let file = read_str_arg!(vm, file_ptr);
+    let params = read_str_arg!(vm, params_ptr);
+    let dir = read_str_arg!(vm, dir_ptr);
+    if std::env::var("PE_VM_TRACE").is_ok() || std::env::var("PE_VM_TRACE_DIALOG").is_ok() {
+        eprintln!(
+            "[pe_vm] ShellExecuteExA size=0x{cb_size:08X} verb={verb:?} file={file:?} params={params:?} dir={dir:?}"
+        );
+    }
+    // hInstApp offset is 0x20 in the 32-bit SHELLEXECUTEINFOA struct.
+    if cb_size >= 0x24 {
+        let _ = vm.write_u32(info_ptr.wrapping_add(0x20), 33);
+    }
+    // hProcess offset is 0x38 in the 32-bit SHELLEXECUTEINFOA struct.
+    if cb_size >= 0x3C {
+        let handle = vm.next_thread_handle;
+        vm.next_thread_handle = vm.next_thread_handle.wrapping_add(1);
+        let _ = vm.write_u32(info_ptr.wrapping_add(0x38), handle);
+    }
+    1
+}
+
 fn sh_get_path_from_id_list_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     crate::vm::windows::check_stub(vm, DLL_NAME, "SHGetPathFromIDListA");
     let (_, buffer) = vm_args!(vm, stack_ptr; u32, u32);
     if buffer != 0 {
-        let _ = vm.write_bytes(buffer, b"C:\\\0");
+        let mut path = vm.default_guest_root();
+        if !path.ends_with(['\\', '/']) {
+            path.push('\\');
+        }
+        let mut bytes = path.as_bytes().to_vec();
+        bytes.push(0);
+        let _ = vm.write_bytes(buffer, &bytes);
         1
     } else {
         0
     }
+}
+
+fn sh_get_file_info_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_path_ptr, _attrs, info_ptr, info_size, _flags) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    if info_ptr == 0 || info_size == 0 {
+        return 0;
+    }
+    let _ = vm.memset(info_ptr, 0, info_size as usize);
+    1
 }
 
 #[cfg(test)]

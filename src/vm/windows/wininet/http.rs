@@ -1,15 +1,14 @@
 //! WinINet API entry points.
 
 use crate::vm::Vm;
-use crate::vm_args;
 
 use super::client::send_http_request;
-use super::store::{alloc_handle, remove_handle, store};
+use super::store::{alloc_handle, cookie_header, remove_handle, store, update_cookies};
 use super::trace::trace_net;
 use super::types::{Connection, InternetHandle, Request, Session};
 use super::utils::{
-    ensure_host_header, host_header_value, network_fallback_host, parse_host, read_optional_bytes,
-    read_optional_string,
+    ensure_cookie_header, ensure_host_header, host_header_value, network_host_override,
+    network_redirect_host, parse_host, read_optional_bytes, read_optional_string, sanitize_headers,
 };
 
 const ERROR_ACCESS_DENIED: u32 = 5;
@@ -21,6 +20,7 @@ const HTTP_QUERY_STATUS_CODE: u32 = 19;
 const HTTP_QUERY_RAW_HEADERS_CRLF: u32 = 22;
 const HTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 const INTERNET_FLAG_SECURE: u32 = 0x0080_0000;
+
 
 pub(super) fn internet_open_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     // InternetOpenA(hAgent, accessType, proxy, bypass, flags).
@@ -65,21 +65,21 @@ pub(super) fn internet_connect_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     if port == 443 {
         secure_hint = true;
     }
-    if let Some(fallback) = network_fallback_host(vm) {
-        let (mut fallback_host, fallback_secure) = parse_host(fallback);
-        let mut fallback_port = None;
-        if let Some((host, port_str)) = fallback_host.rsplit_once(':') {
+    if let Some(redirect) = network_redirect_host(vm) {
+        let (mut redirect_host, redirect_secure) = parse_host(redirect);
+        let mut redirect_port = None;
+        if let Some((host, port_str)) = redirect_host.rsplit_once(':') {
             if let Ok(parsed) = port_str.parse::<u16>() {
-                fallback_host = host.to_string();
+                redirect_host = host.to_string();
                 if parsed > 0 {
-                    fallback_port = Some(parsed);
+                    redirect_port = Some(parsed);
                 }
             }
         }
-        if !fallback_host.is_empty() {
-            server = fallback_host;
-            secure_hint = secure_hint || fallback_secure;
-            port = fallback_port.unwrap_or(0);
+        if !redirect_host.is_empty() {
+            server = redirect_host;
+            secure_hint = secure_hint || redirect_secure;
+            port = redirect_port.unwrap_or(0);
         }
     }
     if server.is_empty() {
@@ -170,7 +170,7 @@ pub(super) fn http_send_request_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     }
 
     let headers = read_optional_string(vm, headers_ptr, headers_len);
-    let body = read_optional_bytes(vm, optional_ptr, optional_len as usize);
+    let body = read_optional_bytes(vm, optional_ptr, optional_len);
 
     let (method, path, host, port, user_agent, secure) = {
         let guard = store().lock().expect("wininet store");
@@ -209,8 +209,24 @@ pub(super) fn http_send_request_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
         ));
     }
 
+    let (connect_host, connect_port, connect_secure) =
+        resolve_connect_target(vm, &host, port, secure);
+    if std::env::var("PE_VM_TRACE_NET").is_ok()
+        && (connect_host != host || connect_port != port || connect_secure != secure)
+    {
+        trace_net(&format!(
+            "HttpSendRequestA connect_host={connect_host} connect_port={connect_port} secure={connect_secure}"
+        ));
+    }
+
     let host_header = host_header_value(&host, port, secure);
+    let headers = sanitize_headers(&headers);
     let headers = ensure_host_header(&headers, &host_header);
+    let headers = if let Some(cookie) = cookie_header(&host) {
+        ensure_cookie_header(&headers, &cookie)
+    } else {
+        headers
+    };
 
     if !vm.network_allowed(&host) {
         vm.set_last_error(ERROR_ACCESS_DENIED);
@@ -218,14 +234,14 @@ pub(super) fn http_send_request_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     }
 
     let response = match send_http_request(
-        &host,
-        port,
+        &connect_host,
+        connect_port,
         &method,
         &path,
         &user_agent,
         &headers,
         &body,
-        secure,
+        connect_secure,
     ) {
         Ok(response) => response,
         Err(err) => {
@@ -235,6 +251,7 @@ pub(super) fn http_send_request_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
         }
     };
 
+    update_cookies(&host, &response.headers);
     let mut guard = store().lock().expect("wininet store");
     if let Some(InternetHandle::Request(request)) = guard.handles.get_mut(&request_handle) {
         request.response = Some(response);
@@ -276,7 +293,15 @@ pub(super) fn http_query_info_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
 
     let (text, number) = match info {
         HTTP_QUERY_STATUS_CODE => (response.status.to_string(), response.status as u32),
-        HTTP_QUERY_CONTENT_LENGTH => (response.body.len().to_string(), response.body.len() as u32),
+        HTTP_QUERY_CONTENT_LENGTH => {
+            let header_len = header_value(&response.raw_headers, "Content-Length")
+                .and_then(|value| value.parse::<u32>().ok());
+            if let Some(value) = header_len {
+                (value.to_string(), value)
+            } else {
+                (response.body.len().to_string(), response.body.len() as u32)
+            }
+        }
         HTTP_QUERY_RAW_HEADERS_CRLF => (response.raw_headers.clone(), 0),
         _ => return 0,
     };
@@ -341,6 +366,13 @@ pub(super) fn internet_read_file(vm: &mut Vm, stack_ptr: u32) -> u32 {
     }
     request.cursor = end;
     let _ = vm.write_u32(bytes_read_ptr, read_len as u32);
+    if std::env::var("PE_VM_TRACE_NET_READ").is_ok() {
+        trace_net(&format!(
+            "InternetReadFile handle=0x{request_handle:08X} to_read={bytes_to_read} read={read_len} cursor={}/{}",
+            request.cursor,
+            response.body.len()
+        ));
+    }
     1
 }
 
@@ -369,10 +401,48 @@ pub(super) fn internet_set_option_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     1
 }
 
+fn header_value(raw_headers: &str, name: &str) -> Option<String> {
+    for line in raw_headers.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case(name) {
+            return Some(value.trim().to_string());
+        }
+    }
+    None
+}
+
 pub(super) fn internet_close_handle(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (handle,) = vm_args!(vm, stack_ptr; u32);
     if handle == 0 {
         return 0;
     }
     remove_handle(handle) as u32
+}
+
+fn resolve_connect_target(vm: &Vm, host: &str, port: u16, secure: bool) -> (String, u16, bool) {
+    let mut connect_host = host.to_string();
+    let mut connect_port = port;
+    let mut connect_secure = secure;
+    if let Some(override_host) = network_host_override(vm, host) {
+        let (mut override_host, override_secure) = parse_host(&override_host);
+        let mut override_port = None;
+        if let Some((host_part, port_str)) = override_host.rsplit_once(':') {
+            if let Ok(parsed) = port_str.parse::<u16>() {
+                override_host = host_part.to_string();
+                if parsed > 0 {
+                    override_port = Some(parsed);
+                }
+            }
+        }
+        if !override_host.is_empty() {
+            connect_host = override_host;
+            if let Some(port_override) = override_port {
+                connect_port = port_override;
+            }
+            connect_secure = connect_secure || override_secure || connect_port == 443;
+        }
+    }
+    (connect_host, connect_port, connect_secure)
 }

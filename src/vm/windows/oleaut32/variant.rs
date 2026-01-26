@@ -1,12 +1,11 @@
 //! VARIANT helpers.
 
-use crate::vm::{Vm, VmError};
-use crate::vm_args;
+use crate::vm::{Value, Vm, VmError};
 
 use super::bstr::{alloc_bstr, read_bstr};
 use super::constants::{
-    DISP_E_TYPEMISMATCH, E_INVALIDARG, S_OK, VARIANT_SIZE, VT_BOOL, VT_BSTR, VT_EMPTY, VT_I4,
-    VT_UI4,
+    DISP_E_TYPEMISMATCH, E_INVALIDARG, S_OK, VARIANT_SIZE, VT_ARRAY, VT_BOOL, VT_BSTR, VT_BYREF,
+    VT_DISPATCH, VT_EMPTY, VT_I4, VT_UI4, VT_UNKNOWN, VT_VARIANT,
 };
 
 fn write_variant_bool(vm: &mut Vm, dest: u32, value: u32) -> Result<(), VmError> {
@@ -36,6 +35,8 @@ pub(super) fn variant_clear(vm: &mut Vm, stack_ptr: u32) -> u32 {
     if ptr == 0 {
         return E_INVALIDARG;
     }
+    let vt = vm.read_u16(ptr).unwrap_or(VT_EMPTY);
+    clear_variant_contents(vm, ptr, vt);
     let _ = vm.write_bytes(ptr, &[0u8; VARIANT_SIZE]);
     S_OK
 }
@@ -46,26 +47,42 @@ pub(super) fn variant_copy(vm: &mut Vm, stack_ptr: u32) -> u32 {
     if dest == 0 || src == 0 {
         return E_INVALIDARG;
     }
+    if dest == src {
+        return S_OK;
+    }
     let src_vt = vm.read_u16(src).unwrap_or(VT_EMPTY);
-    let result = match src_vt {
-        VT_EMPTY => write_variant_u32(vm, dest, VT_EMPTY, 0),
+    let write = match src_vt {
+        VT_EMPTY => Ok(VariantWrite::U32(VT_EMPTY, 0)),
         VT_I4 | VT_UI4 => {
             let value = vm.read_u32(src + 8).unwrap_or(0);
-            write_variant_u32(vm, dest, src_vt, value)
+            Ok(VariantWrite::U32(src_vt, value))
         }
         VT_BOOL => {
             let value = vm.read_u16(src + 8).unwrap_or(0) as u32;
-            write_variant_bool(vm, dest, value)
+            Ok(VariantWrite::Bool(value))
         }
         VT_BSTR => {
             let ptr = vm.read_u32(src + 8).unwrap_or(0);
             let text = read_bstr(vm, ptr).unwrap_or_default();
-            alloc_bstr(vm, &text).and_then(|bstr| write_variant_u32(vm, dest, VT_BSTR, bstr))
+            alloc_bstr(vm, &text).map(|bstr| VariantWrite::U32(VT_BSTR, bstr))
+        }
+        VT_DISPATCH | VT_UNKNOWN => {
+            let obj_ptr = vm.read_u32(src + 8).unwrap_or(0);
+            addref_com_interface(vm, obj_ptr);
+            Ok(VariantWrite::U32(src_vt, obj_ptr))
         }
         _ => Err(VmError::InvalidConfig("variant copy unsupported")),
     };
-    match result {
-        Ok(()) => S_OK,
+    match write {
+        Ok(write) => {
+            let dest_vt = vm.read_u16(dest).unwrap_or(VT_EMPTY);
+            clear_variant_contents(vm, dest, dest_vt);
+            if apply_variant_write(vm, dest, write).is_ok() {
+                S_OK
+            } else {
+                E_INVALIDARG
+            }
+        }
         Err(_) => E_INVALIDARG,
     }
 }
@@ -78,62 +95,68 @@ pub(super) fn variant_change_type(vm: &mut Vm, stack_ptr: u32) -> u32 {
         return E_INVALIDARG;
     }
     let src_vt = vm.read_u16(src).unwrap_or(VT_EMPTY);
-    let result = match (src_vt, vt) {
+    let src_u32 = vm.read_u32(src + 8).unwrap_or(0);
+    let src_u16 = vm.read_u16(src + 8).unwrap_or(0) as u32;
+    let src_text = if src_vt == VT_BSTR {
+        read_bstr(vm, src_u32).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let write = match (src_vt, vt) {
         (VT_I4, VT_I4) | (VT_UI4, VT_UI4) => {
-            let value = vm.read_u32(src + 8).unwrap_or(0);
-            write_variant_u32(vm, dest, vt, value)
+            Ok(VariantWrite::U32(vt, src_u32))
         }
         (VT_BSTR, VT_I4) | (VT_BSTR, VT_UI4) => {
-            let ptr = vm.read_u32(src + 8).unwrap_or(0);
-            let text = read_bstr(vm, ptr).unwrap_or_default();
-            let parsed = text.trim().parse::<u32>().unwrap_or(0);
-            write_variant_u32(vm, dest, vt, parsed)
+            let parsed = src_text.trim().parse::<u32>().unwrap_or(0);
+            Ok(VariantWrite::U32(vt, parsed))
         }
         (VT_I4, VT_BOOL) | (VT_UI4, VT_BOOL) => {
-            let value = vm.read_u32(src + 8).unwrap_or(0) != 0;
-            write_variant_bool(vm, dest, if value { 0xFFFF } else { 0 })
+            let value = src_u32 != 0;
+            Ok(VariantWrite::Bool(if value { 0xFFFF } else { 0 }))
         }
         (VT_BSTR, VT_BSTR) => {
-            let ptr = vm.read_u32(src + 8).unwrap_or(0);
-            let text = read_bstr(vm, ptr).unwrap_or_default();
-            alloc_bstr(vm, &text).and_then(|bstr| write_variant_u32(vm, dest, vt, bstr))
+            alloc_bstr(vm, &src_text).map(|bstr| VariantWrite::U32(vt, bstr))
         }
         (VT_I4, VT_BSTR) | (VT_UI4, VT_BSTR) => {
-            let value = vm.read_u32(src + 8).unwrap_or(0);
-            let text = format!("{value}");
-            alloc_bstr(vm, &text).and_then(|bstr| write_variant_u32(vm, dest, vt, bstr))
+            let text = format!("{src_u32}");
+            alloc_bstr(vm, &text).map(|bstr| VariantWrite::U32(vt, bstr))
         }
         (VT_EMPTY, VT_BSTR) => {
-            alloc_bstr(vm, "").and_then(|bstr| write_variant_u32(vm, dest, vt, bstr))
+            alloc_bstr(vm, "").map(|bstr| VariantWrite::U32(vt, bstr))
         }
         (VT_BOOL, VT_BOOL) => {
-            let value = vm.read_u16(src + 8).unwrap_or(0) as u32;
-            write_variant_bool(vm, dest, value)
+            Ok(VariantWrite::Bool(src_u16))
         }
         (VT_BOOL, VT_I4) | (VT_BOOL, VT_UI4) => {
-            let value = if vm.read_u16(src + 8).unwrap_or(0) != 0 {
-                1
-            } else {
-                0
-            };
-            write_variant_u32(vm, dest, vt, value)
+            let value = if src_u16 != 0 { 1 } else { 0 };
+            Ok(VariantWrite::U32(vt, value))
         }
         (VT_BSTR, VT_BOOL) => {
-            let ptr = vm.read_u32(src + 8).unwrap_or(0);
-            let text = read_bstr(vm, ptr).unwrap_or_default();
-            let normalized = text.trim().to_ascii_lowercase();
+            let normalized = src_text.trim().to_ascii_lowercase();
             let value = matches!(normalized.as_str(), "1" | "true" | "yes" | "on" | "-1");
-            write_variant_bool(vm, dest, if value { 0xFFFF } else { 0 })
+            Ok(VariantWrite::Bool(if value { 0xFFFF } else { 0 }))
         }
         (VT_BOOL, VT_BSTR) => {
-            let flag = vm.read_u16(src + 8).unwrap_or(0) != 0;
+            let flag = src_u16 != 0;
             let text = if flag { "True" } else { "False" };
-            alloc_bstr(vm, text).and_then(|bstr| write_variant_u32(vm, dest, vt, bstr))
+            alloc_bstr(vm, text).map(|bstr| VariantWrite::U32(vt, bstr))
         }
         _ => Err(VmError::InvalidConfig("variant change type unsupported")),
     };
-    match result {
-        Ok(()) => S_OK,
+    match write {
+        Ok(write) => {
+            if dest == src {
+                clear_variant_contents(vm, dest, src_vt);
+            } else {
+                let dest_vt = vm.read_u16(dest).unwrap_or(VT_EMPTY);
+                clear_variant_contents(vm, dest, dest_vt);
+            }
+            if apply_variant_write(vm, dest, write).is_ok() {
+                S_OK
+            } else {
+                DISP_E_TYPEMISMATCH
+            }
+        }
         Err(_) => DISP_E_TYPEMISMATCH,
     }
 }
@@ -154,11 +177,214 @@ pub(super) fn write_variant_u32(
     Ok(())
 }
 
+enum VariantWrite {
+    U32(u16, u32),
+    Bool(u32),
+}
+
+fn apply_variant_write(vm: &mut Vm, dest: u32, write: VariantWrite) -> Result<(), VmError> {
+    match write {
+        VariantWrite::U32(vt, value) => write_variant_u32(vm, dest, vt, value),
+        VariantWrite::Bool(value) => write_variant_bool(vm, dest, value),
+    }
+}
+
+fn clear_variant_contents(vm: &mut Vm, ptr: u32, vt: u16) {
+    if ptr == 0 {
+        return;
+    }
+    if (vt & VT_ARRAY) != 0 {
+        let array_ptr = if (vt & VT_BYREF) != 0 {
+            let value_ptr = vm.read_u32(ptr + 8).unwrap_or(0);
+            vm.read_u32(value_ptr).unwrap_or(0)
+        } else {
+            vm.read_u32(ptr + 8).unwrap_or(0)
+        };
+        free_safearray(vm, array_ptr);
+        return;
+    }
+    let base = vt & !VT_BYREF;
+    if (vt & VT_BYREF) != 0 {
+        let value_ptr = vm.read_u32(ptr + 8).unwrap_or(0);
+        match base {
+            VT_BSTR => {
+                let bstr_ptr = vm.read_u32(value_ptr).unwrap_or(0);
+                free_bstr(vm, bstr_ptr);
+            }
+            VT_VARIANT => {
+                clear_variant_ref(vm, value_ptr);
+            }
+            VT_DISPATCH | VT_UNKNOWN => {
+                let obj_ptr = vm.read_u32(value_ptr).unwrap_or(0);
+                release_com_interface(vm, obj_ptr);
+            }
+            _ => {}
+        }
+        return;
+    }
+    match base {
+        VT_BSTR => {
+            let bstr_ptr = vm.read_u32(ptr + 8).unwrap_or(0);
+            free_bstr(vm, bstr_ptr);
+        }
+        VT_VARIANT => {
+            let value_ptr = vm.read_u32(ptr + 8).unwrap_or(0);
+            clear_variant_ref(vm, value_ptr);
+            free_if_heap(vm, value_ptr);
+        }
+        VT_DISPATCH | VT_UNKNOWN => {
+            let obj_ptr = vm.read_u32(ptr + 8).unwrap_or(0);
+            release_com_interface(vm, obj_ptr);
+        }
+        _ => {}
+    }
+}
+
+fn clear_variant_ref(vm: &mut Vm, ptr: u32) {
+    if ptr == 0 {
+        return;
+    }
+    let vt = vm.read_u16(ptr).unwrap_or(VT_EMPTY);
+    clear_variant_contents(vm, ptr, vt);
+    let _ = vm.write_bytes(ptr, &[0u8; VARIANT_SIZE]);
+}
+
+fn free_safearray(vm: &mut Vm, array_ptr: u32) {
+    if array_ptr == 0 || vm.heap_size(array_ptr).is_none() {
+        return;
+    }
+    let data_ptr = vm.read_u32(array_ptr + 12).unwrap_or(0);
+    if data_ptr != 0 {
+        free_if_heap(vm, data_ptr);
+    }
+    let _ = vm.heap_free(array_ptr);
+}
+
+fn free_bstr(vm: &mut Vm, bstr_ptr: u32) {
+    if bstr_ptr < 4 {
+        return;
+    }
+    let base = bstr_ptr - 4;
+    free_if_heap(vm, base);
+}
+
+fn free_if_heap(vm: &mut Vm, ptr: u32) {
+    if ptr == 0 {
+        return;
+    }
+    if vm.heap_size(ptr).is_some() {
+        let _ = vm.heap_free(ptr);
+    }
+}
+
+fn addref_com_interface(vm: &mut Vm, obj_ptr: u32) {
+    if obj_ptr == 0 || !vm.contains_addr(obj_ptr) {
+        return;
+    }
+    let vtable_ptr = vm.read_u32(obj_ptr).unwrap_or(0);
+    if vtable_ptr == 0 || !vm.contains_addr(vtable_ptr) {
+        return;
+    }
+    let entry = vtable_ptr.wrapping_add(4);
+    let addref_ptr = vm.read_u32(entry).unwrap_or(0);
+    if addref_ptr == 0 || !vm.contains_addr(addref_ptr) {
+        return;
+    }
+    if detect_thiscall(vm, addref_ptr) {
+        let _ = vm.execute_at_with_stack_with_ecx(addref_ptr, obj_ptr, &[]);
+    } else {
+        let _ = vm.execute_at_with_stack(addref_ptr, &[Value::U32(obj_ptr)]);
+    }
+}
+
+fn release_com_interface(vm: &mut Vm, obj_ptr: u32) {
+    if obj_ptr == 0 || !vm.contains_addr(obj_ptr) {
+        return;
+    }
+    let vtable_ptr = vm.read_u32(obj_ptr).unwrap_or(0);
+    if vtable_ptr == 0 || !vm.contains_addr(vtable_ptr) {
+        return;
+    }
+    let entry = vtable_ptr.wrapping_add(8);
+    let release_ptr = vm.read_u32(entry).unwrap_or(0);
+    if release_ptr == 0 || !vm.contains_addr(release_ptr) {
+        return;
+    }
+    if detect_thiscall(vm, release_ptr) {
+        let _ = vm.execute_at_with_stack_with_ecx(release_ptr, obj_ptr, &[]);
+    } else {
+        let _ = vm.execute_at_with_stack(release_ptr, &[Value::U32(obj_ptr)]);
+    }
+}
+
+fn detect_thiscall(vm: &Vm, entry: u32) -> bool {
+    let mut bytes = [0u8; 160];
+    for (idx, slot) in bytes.iter_mut().enumerate() {
+        *slot = vm.read_u8(entry.wrapping_add(idx as u32)).unwrap_or(0);
+    }
+
+    for idx in 0..bytes.len().saturating_sub(3) {
+        if bytes[idx] == 0x8B
+            && bytes[idx + 1] == 0x44
+            && bytes[idx + 2] == 0x24
+            && bytes[idx + 3] == 0x04
+        {
+            return false;
+        }
+        if bytes[idx] == 0xFF
+            && bytes[idx + 1] == 0x74
+            && bytes[idx + 2] == 0x24
+            && bytes[idx + 3] == 0x04
+        {
+            return false;
+        }
+    }
+    for idx in 0..bytes.len().saturating_sub(2) {
+        if bytes[idx] == 0x8B && bytes[idx + 1] == 0x45 && bytes[idx + 2] == 0x08 {
+            return false;
+        }
+        if bytes[idx] == 0x8B && bytes[idx + 1] == 0x75 && bytes[idx + 2] == 0x08 {
+            return false;
+        }
+        if bytes[idx] == 0x8B && bytes[idx + 1] == 0x4D && bytes[idx + 2] == 0x08 {
+            return false;
+        }
+        if bytes[idx] == 0x8B && bytes[idx + 1] == 0x55 && bytes[idx + 2] == 0x08 {
+            return false;
+        }
+        if bytes[idx] == 0x8B && bytes[idx + 1] == 0x5D && bytes[idx + 2] == 0x08 {
+            return false;
+        }
+        if bytes[idx] == 0x8B && bytes[idx + 1] == 0x7D && bytes[idx + 2] == 0x08 {
+            return false;
+        }
+        if bytes[idx] == 0xFF && bytes[idx + 1] == 0x75 && bytes[idx + 2] == 0x08 {
+            return false;
+        }
+        if bytes[idx] == 0x8D && bytes[idx + 1] == 0x45 && bytes[idx + 2] == 0x08 {
+            return false;
+        }
+    }
+
+    for idx in 0..bytes.len().saturating_sub(1) {
+        let opcode = bytes[idx];
+        if !matches!(opcode, 0x8B | 0x89 | 0x8A | 0x8D) {
+            continue;
+        }
+        let modrm = bytes[idx + 1];
+        let mod_bits = modrm & 0xC0;
+        let rm = modrm & 0x07;
+        if mod_bits != 0xC0 && rm == 0x01 {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::vm::{Architecture, VmConfig};
-    use crate::vm_set_args;
 
     fn create_test_vm() -> Vm {
         let mut vm = Vm::new(VmConfig::new().architecture(Architecture::X86)).expect("vm");

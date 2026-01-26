@@ -1,13 +1,16 @@
 //! Minimal HTTP client used by WinINet stubs.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
 
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use native_tls::{HandshakeError, TlsConnector};
 
 use super::trace::{log_http_request, log_http_response};
 use super::types::Response;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn send_http_request(
     host: &str,
     port: u16,
@@ -19,16 +22,55 @@ pub(crate) fn send_http_request(
     secure: bool,
 ) -> Result<Response, std::io::Error> {
     if secure {
-        let tcp = TcpStream::connect((host, port))?;
+        let tcp = connect_tcp(host, port)?;
         let connector = tls_connector()?;
         let tls = connector.connect(host, tcp).map_err(tls_handshake_error)?;
         send_request_over_stream(tls, host, port, method, path, user_agent, headers, body)
     } else {
-        let tcp = TcpStream::connect((host, port))?;
+        let tcp = connect_tcp(host, port)?;
         send_request_over_stream(tcp, host, port, method, path, user_agent, headers, body)
     }
 }
 
+
+fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, std::io::Error> {
+    let timeout = env_timeout_duration("PE_VM_INET_CONNECT_TIMEOUT_MS", "PE_VM_INET_TIMEOUT_MS");
+    let stream = if let Some(timeout) = timeout {
+        let mut addrs = (host, port).to_socket_addrs()?;
+        let addr = addrs
+            .next()
+            .ok_or_else(|| std::io::Error::other("resolve failed"))?;
+        TcpStream::connect_timeout(&addr, timeout)?
+    } else {
+        TcpStream::connect((host, port))?
+    };
+    apply_stream_timeouts(&stream);
+    Ok(stream)
+}
+
+fn apply_stream_timeouts(stream: &TcpStream) {
+    if let Some(timeout) = env_timeout_duration("PE_VM_INET_READ_TIMEOUT_MS", "PE_VM_INET_TIMEOUT_MS") {
+        let _ = stream.set_read_timeout(Some(timeout));
+    }
+    if let Some(timeout) = env_timeout_duration("PE_VM_INET_WRITE_TIMEOUT_MS", "PE_VM_INET_TIMEOUT_MS") {
+        let _ = stream.set_write_timeout(Some(timeout));
+    }
+}
+
+fn env_timeout_duration(primary: &str, fallback: &str) -> Option<Duration> {
+    env_timeout_ms(primary)
+        .or_else(|| env_timeout_ms(fallback))
+        .map(Duration::from_millis)
+}
+
+fn env_timeout_ms(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn send_request_over_stream<S: Read + Write>(
     mut stream: S,
     host: &str,
@@ -84,7 +126,7 @@ fn send_request_over_stream<S: Read + Write>(
         }
     }
     let response = parse_http_response(&response_bytes);
-    log_http_response(response.status, &response.body);
+    log_http_response(response.status, &response.raw_headers, &response.body);
     Ok(response)
 }
 
@@ -93,7 +135,7 @@ fn tls_connector() -> Result<TlsConnector, std::io::Error> {
 }
 
 fn tls_error(err: native_tls::Error) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::Other, err)
+    std::io::Error::other(err)
 }
 
 fn tls_handshake_error(err: HandshakeError<TcpStream>) -> std::io::Error {
@@ -127,10 +169,12 @@ fn parse_http_response(bytes: &[u8]) -> Response {
     }) {
         body_bytes = decode_chunked(&body_bytes);
     }
+    body_bytes = decode_content_encoding(&headers, body_bytes);
     Response {
         status,
         body: body_bytes,
         raw_headers: header_text,
+        headers,
     }
 }
 
@@ -166,6 +210,46 @@ fn decode_chunked(bytes: &[u8]) -> Vec<u8> {
         cursor += size + 2;
     }
     out
+}
+
+fn decode_content_encoding(headers: &[(String, String)], body: Vec<u8>) -> Vec<u8> {
+    let encoding = headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, value)| value.to_ascii_lowercase());
+    let Some(encoding) = encoding else {
+        return body;
+    };
+    let encoding = encoding
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    match encoding.as_str() {
+        "gzip" => decode_gzip(&body).unwrap_or(body),
+        "deflate" => decode_deflate(&body).unwrap_or(body),
+        _ => body,
+    }
+}
+
+fn decode_gzip(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut decoder = GzDecoder::new(bytes);
+    read_all(&mut decoder)
+}
+
+fn decode_deflate(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut decoder = ZlibDecoder::new(bytes);
+    if let Some(out) = read_all(&mut decoder) {
+        return Some(out);
+    }
+    let mut decoder = DeflateDecoder::new(bytes);
+    read_all(&mut decoder)
+}
+
+fn read_all(reader: &mut dyn Read) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    reader.read_to_end(&mut out).ok().map(|_| out)
 }
 
 fn find_crlf(bytes: &[u8], start: usize) -> Option<usize> {

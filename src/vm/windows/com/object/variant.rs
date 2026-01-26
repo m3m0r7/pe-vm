@@ -7,8 +7,8 @@ use crate::vm::{ComOutParam, Vm, VmError};
 use super::{ComArg, ComValue};
 use super::{
     DISP_E_PARAMNOTFOUND, DISP_E_TYPEMISMATCH, PARAMFLAG_FIN, PARAMFLAG_FOUT, PARAMFLAG_FRETVAL,
-    VARIANT_SIZE, VT_BOOL, VT_BSTR, VT_BYREF, VT_EMPTY, VT_ERROR, VT_I1, VT_I4, VT_INT, VT_NULL,
-    VT_UI1, VT_UI4, VT_UINT, VT_USERDEFINED, VT_VARIANT,
+    VARIANT_SIZE, VT_BOOL, VT_BSTR, VT_BYREF, VT_EMPTY, VT_ERROR, VT_HRESULT, VT_I1, VT_I4,
+    VT_INT, VT_NULL, VT_UI1, VT_UI4, VT_UINT, VT_USERDEFINED, VT_VARIANT, VT_VOID,
 };
 
 const DEFAULT_BYTE_BUFFER_SIZE: usize = 110_000;
@@ -50,25 +50,42 @@ pub(super) fn build_variant_array_typed(
     }
 
     // Detect if TypeLib incorrectly marks input params as FRETVAL.
-    // If method has explicit return type and only one FRETVAL param AND we have args, treat it as input.
-    // If caller passed no args, the FRETVAL param is a true output (not an input).
-    let has_explicit_return = func.ret_vt != VT_EMPTY && func.ret_vt != 0;
-    let only_fretval = func.params.len() == 1
-        && func
+    // If method has explicit return type and only one retval-ish param AND we have args,
+    // treat it as an input. Otherwise, skip it from DISPPARAMS.
+    let has_explicit_return = func.ret_vt != VT_EMPTY
+        && func.ret_vt != 0
+        && func.ret_vt != VT_HRESULT
+        && func.ret_vt != VT_VOID;
+    let retval_index = infer_retval_index(func);
+    let only_retval = func.params.len() == 1 && retval_index == Some(0);
+    let fretval_is_input = has_explicit_return && only_retval && !args.is_empty();
+    if std::env::var("PE_VM_TRACE_COM").is_ok() {
+        let flags = func
             .params
             .iter()
-            .all(|p| (p.flags & PARAMFLAG_FRETVAL) != 0);
-    let fretval_is_input = has_explicit_return && only_fretval && !args.is_empty();
+            .map(|param| format!("0x{:08X}", param.flags))
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!(
+            "[pe_vm] build_variant_array_typed memid=0x{:08X} ret_vt=0x{:04X} args={} params={} retval_index={:?} flags=[{flags}]",
+            func.memid,
+            func.ret_vt,
+            args.len(),
+            func.params.len(),
+            retval_index
+        );
+    }
 
     let expected_inputs = func
         .params
         .iter()
-        .filter(|param| {
-            let is_fretval = (param.flags & PARAMFLAG_FRETVAL) != 0;
-            if !is_fretval {
-                return !is_out_only(param.flags);
+        .enumerate()
+        .filter(|(index, param)| {
+            let is_retval = retval_index == Some(*index);
+            if is_retval {
+                return fretval_is_input;
             }
-            fretval_is_input
+            !is_out_only(param.flags)
         })
         .count();
     if args.len() > expected_inputs {
@@ -80,7 +97,7 @@ pub(super) fn build_variant_array_typed(
     let mut required_inputs = Vec::new();
     let mut optional_inputs = Vec::new();
     for (index, param) in func.params.iter().enumerate() {
-        let is_retval = (param.flags & PARAMFLAG_FRETVAL) != 0;
+        let is_retval = retval_index == Some(index);
         if is_retval && !fretval_is_input {
             continue;
         }
@@ -116,14 +133,14 @@ pub(super) fn build_variant_array_typed(
     let mut params = Vec::with_capacity(func.params.len());
     let mut out_params = Vec::new();
     for (index, param) in func.params.iter().enumerate() {
-        let is_retval = (param.flags & PARAMFLAG_FRETVAL) != 0;
+        let is_retval = retval_index == Some(index);
         // Skip FRETVAL params unless they should be treated as inputs
         if is_retval && !fretval_is_input {
             continue;
         }
         let out_only = is_out_only(param.flags);
         let in_out = (param.flags & PARAMFLAG_FOUT) != 0 && (param.flags & PARAMFLAG_FIN) != 0;
-        let arg = if out_only { None } else { arg_slots[index] };
+        let arg = arg_slots[index];
         let force_out = out_only || in_out;
         let (vt, value, out_ptr) = if is_byte_buffer_param(param.vt, param.flags) && arg.is_none() {
             let buffer_len =
@@ -338,6 +355,45 @@ fn is_out_only(flags: u32) -> bool {
     (flags & PARAMFLAG_FOUT) != 0 && (flags & PARAMFLAG_FIN) == 0
 }
 
+fn base_vt(vt: u16) -> u16 {
+    vt & !VT_BYREF
+}
+
+fn vt_matches_ret(ret_vt: u16, param_vt: u16) -> bool {
+    let ret = base_vt(ret_vt);
+    let param = base_vt(param_vt);
+    match ret {
+        VT_I4 | VT_INT | VT_UI4 | VT_UINT => {
+            matches!(param, VT_I4 | VT_INT | VT_UI4 | VT_UINT)
+        }
+        _ => ret == param,
+    }
+}
+
+fn infer_retval_index(func: &FuncDesc) -> Option<usize> {
+    if func.ret_vt == VT_EMPTY || func.ret_vt == 0 {
+        return None;
+    }
+    if let Some((index, _)) = func
+        .params
+        .iter()
+        .enumerate()
+        .find(|(_, param)| (param.flags & PARAMFLAG_FRETVAL) != 0)
+    {
+        return Some(index);
+    }
+    let out_only = func
+        .params
+        .iter()
+        .enumerate()
+        .filter(|(_, param)| is_out_only(param.flags))
+        .collect::<Vec<_>>();
+    if out_only.len() == 1 && vt_matches_ret(func.ret_vt, out_only[0].1.vt) {
+        return Some(out_only[0].0);
+    }
+    None
+}
+
 fn is_byte_buffer_param(vt: u16, flags: u32) -> bool {
     let in_out = (flags & PARAMFLAG_FOUT) != 0 && (flags & PARAMFLAG_FIN) != 0;
     if !in_out || (vt & VT_BYREF) == 0 {
@@ -401,5 +457,29 @@ pub(super) fn read_variant(vm: &Vm, addr: u32) -> Result<ComValue, VmError> {
             Ok(ComValue::BStr(value))
         }
         _ => Err(VmError::InvalidConfig("unsupported variant return type")),
+    }
+}
+
+pub(super) fn read_out_param_value(vm: &Vm, param: &ComOutParam) -> Result<ComValue, VmError> {
+    if param.ptr == 0 {
+        return Err(VmError::InvalidConfig("out param pointer is null"));
+    }
+    let base = param.vt & !VT_BYREF;
+    match base {
+        VT_I1 | VT_UI1 | VT_I4 | VT_UI4 | VT_INT | VT_UINT | VT_USERDEFINED | VT_NULL => {
+            Ok(ComValue::I4(vm.read_u32(param.ptr)? as i32))
+        }
+        VT_BOOL => Ok(ComValue::I4(if vm.read_u16(param.ptr)? != 0 {
+            1
+        } else {
+            0
+        })),
+        VT_BSTR => {
+            let bstr_ptr = vm.read_u32(param.ptr)?;
+            let value = oleaut32::read_bstr(vm, bstr_ptr)?;
+            Ok(ComValue::BStr(value))
+        }
+        VT_VARIANT => read_variant(vm, param.ptr),
+        _ => Err(VmError::InvalidConfig("unsupported out param type")),
     }
 }

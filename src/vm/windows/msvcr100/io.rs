@@ -1,8 +1,6 @@
 //! Low-level I/O for MSVCR100.dll (minimal subset used by the VM).
 
-use crate::read_wide_or_utf16le_str;
 use crate::vm::Vm;
-use crate::vm_args;
 
 const DLL: &str = "MSVCR100.dll";
 
@@ -23,30 +21,145 @@ fn read_c_string(vm: &Vm, ptr: u32) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn open_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
-    // int _open(const char *path, int oflag, int pmode)
-    let (path_ptr, oflag, _pmode) = vm_args!(vm, stack_ptr; u32, u32, u32);
-    let path = read_c_string(vm, path_ptr);
+fn open_with_flags(vm: &mut Vm, path: &str, oflag: u32) -> Result<u32, u32> {
     if path.is_empty() {
-        return u32::MAX;
+        return Err(22); // EINVAL
     }
     let access = oflag & 0x3;
     let readable = access != 0x1; // not O_WRONLY
     let writable = access != 0x0; // not O_RDONLY
     let create = (oflag & 0x100) != 0 || (oflag & 0x200) != 0;
     let truncate = (oflag & 0x200) != 0;
-    match vm.file_open(&path, readable, writable, create, truncate) {
-        Ok(handle) => handle,
-        Err(_) => u32::MAX,
+    let append = (oflag & 0x8) != 0;
+    match vm.file_open(path, readable, writable, create, truncate) {
+        Ok(handle) => {
+            if append {
+                let _ = vm.file_seek(handle, 0, 2);
+            }
+            Ok(handle)
+        }
+        Err(_) => Err(2), // ENOENT
     }
 }
-define_stub_fn!(DLL, wopen_impl, 0);
-define_stub_fn!(DLL, sopen_impl, 0);
-define_stub_fn!(DLL, sopen_s_impl, 0);
-define_stub_fn!(DLL, wsopen_impl, 0);
-define_stub_fn!(DLL, wsopen_s_impl, 0);
-define_stub_fn!(DLL, creat_impl, 0);
-define_stub_fn!(DLL, wcreat_impl, 0);
+
+fn open_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    // int _open(const char *path, int oflag, int pmode)
+    let (path_ptr, oflag, _pmode) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    let path = read_c_string(vm, path_ptr);
+    let result = open_with_flags(vm, &path, oflag).unwrap_or(u32::MAX);
+    if std::env::var("PE_VM_TRACE").is_ok() || std::env::var("PE_VM_TRACE_FILE").is_ok() {
+        eprintln!(
+            "[pe_vm] _open path={path:?} oflag=0x{oflag:08X} -> 0x{result:08X}"
+        );
+    }
+    result
+}
+
+fn wopen_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (path_ptr, oflag, _pmode) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    let path = read_wide_or_utf16le_str!(vm, path_ptr);
+    let result = open_with_flags(vm, &path, oflag).unwrap_or(u32::MAX);
+    if std::env::var("PE_VM_TRACE").is_ok() || std::env::var("PE_VM_TRACE_FILE").is_ok() {
+        eprintln!(
+            "[pe_vm] _wopen path={path:?} oflag=0x{oflag:08X} -> 0x{result:08X}"
+        );
+    }
+    result
+}
+
+fn sopen_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (path_ptr, oflag, _shflag, _pmode) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    let path = read_c_string(vm, path_ptr);
+    let result = open_with_flags(vm, &path, oflag).unwrap_or(u32::MAX);
+    if std::env::var("PE_VM_TRACE").is_ok() || std::env::var("PE_VM_TRACE_FILE").is_ok() {
+        eprintln!(
+            "[pe_vm] _sopen path={path:?} oflag=0x{oflag:08X} -> 0x{result:08X}"
+        );
+    }
+    result
+}
+
+fn sopen_s_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (out_ptr, path_ptr, oflag, _shflag, _pmode) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    if out_ptr != 0 {
+        let _ = vm.write_u32(out_ptr, u32::MAX);
+    }
+    let path = read_c_string(vm, path_ptr);
+    let result = match open_with_flags(vm, &path, oflag) {
+        Ok(handle) => {
+            if out_ptr != 0 {
+                let _ = vm.write_u32(out_ptr, handle);
+            }
+            0
+        }
+        Err(code) => code,
+    };
+    if std::env::var("PE_VM_TRACE").is_ok() || std::env::var("PE_VM_TRACE_FILE").is_ok() {
+        eprintln!(
+            "[pe_vm] _sopen_s path={path:?} oflag=0x{oflag:08X} -> {result}"
+        );
+    }
+    result
+}
+
+fn wsopen_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (path_ptr, oflag, _shflag, _pmode) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    let path = read_wide_or_utf16le_str!(vm, path_ptr);
+    let result = open_with_flags(vm, &path, oflag).unwrap_or(u32::MAX);
+    if std::env::var("PE_VM_TRACE").is_ok() || std::env::var("PE_VM_TRACE_FILE").is_ok() {
+        eprintln!(
+            "[pe_vm] _wsopen path={path:?} oflag=0x{oflag:08X} -> 0x{result:08X}"
+        );
+    }
+    result
+}
+
+fn wsopen_s_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (out_ptr, path_ptr, oflag, _shflag, _pmode) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    if out_ptr != 0 {
+        let _ = vm.write_u32(out_ptr, u32::MAX);
+    }
+    let path = read_wide_or_utf16le_str!(vm, path_ptr);
+    let result = match open_with_flags(vm, &path, oflag) {
+        Ok(handle) => {
+            if out_ptr != 0 {
+                let _ = vm.write_u32(out_ptr, handle);
+            }
+            0
+        }
+        Err(code) => code,
+    };
+    if std::env::var("PE_VM_TRACE").is_ok() || std::env::var("PE_VM_TRACE_FILE").is_ok() {
+        eprintln!(
+            "[pe_vm] _wsopen_s path={path:?} oflag=0x{oflag:08X} -> {result}"
+        );
+    }
+    result
+}
+
+fn creat_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (path_ptr, _pmode) = vm_args!(vm, stack_ptr; u32, u32);
+    let path = read_c_string(vm, path_ptr);
+    let oflag = 0x100 | 0x200 | 0x1; // O_CREAT | O_TRUNC | O_WRONLY
+    let result = open_with_flags(vm, &path, oflag).unwrap_or(u32::MAX);
+    if std::env::var("PE_VM_TRACE").is_ok() || std::env::var("PE_VM_TRACE_FILE").is_ok() {
+        eprintln!("[pe_vm] _creat path={path:?} -> 0x{result:08X}");
+    }
+    result
+}
+
+fn wcreat_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (path_ptr, _pmode) = vm_args!(vm, stack_ptr; u32, u32);
+    let path = read_wide_or_utf16le_str!(vm, path_ptr);
+    let oflag = 0x100 | 0x200 | 0x1; // O_CREAT | O_TRUNC | O_WRONLY
+    let result = open_with_flags(vm, &path, oflag).unwrap_or(u32::MAX);
+    if std::env::var("PE_VM_TRACE").is_ok() || std::env::var("PE_VM_TRACE_FILE").is_ok() {
+        eprintln!("[pe_vm] _wcreat path={path:?} -> 0x{result:08X}");
+    }
+    result
+}
 
 fn close_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (handle,) = vm_args!(vm, stack_ptr; u32);

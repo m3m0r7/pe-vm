@@ -28,8 +28,11 @@ pub(crate) fn exec(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), V
         }
 
         // SSE instructions
-        MovupsToXmm | MovupsFromXmm | MovlpsFromXmm | Xorps | Punpcklbw | Punpcklwd | MovdToXmm
-        | Movdqa | Pshufd | MovdFromXmm | Movdqu | Movq | Pxor => {
+        MovupsToXmm | MovupsFromXmm | MovlpsFromXmm | Cvtsi2ss | Cvttss2si | MovapsToXmm
+        | MovapsFromXmm | Comiss | Ucomiss | Xorps | Addps | Mulps | Subps | Punpcklbw
+        | Punpcklwd | Punpckldq | Pcmpgtd | MovdToXmm | Movdqa | Pshufd | PshiftImm
+        | MovdFromXmm | Movdqu | Cmpps | Psrlq | Movq | Pand | Pandn | Por | Psllq | Psubq
+        | Pxor => {
             sse::exec_rm32(vm, cursor, prefixes)
         }
 

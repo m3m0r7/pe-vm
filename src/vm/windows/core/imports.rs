@@ -107,16 +107,38 @@ impl Vm {
                 format!("{}!<unknown>", import.module)
             };
             if let Some(name) = &import.name {
+                if let Some(data_addr) = self.resolve_import_data(&import.module, name) {
+                    let iat_addr = base + import.iat_rva;
+                    let _ = self.write_u32(iat_addr, data_addr);
+                    self.imports_by_iat_name.insert(iat_addr, label.clone());
+                    continue;
+                }
+            }
+            if let Some(name) = &import.name {
                 if let Some(func) = self
                     .imports_by_name
                     .get(&import_key(&import.module, name))
                     .copied()
                 {
                     resolved = Some(func);
-                } else if let Some(func) =
-                    self.imports_by_any.get(&name.to_ascii_lowercase()).copied()
-                {
-                    resolved = Some(func);
+                } else {
+                    for alias in import_module_aliases(&import.module) {
+                        if let Some(func) = self
+                            .imports_by_name
+                            .get(&import_key(alias, name))
+                            .copied()
+                        {
+                            resolved = Some(func);
+                            break;
+                        }
+                    }
+                    if resolved.is_none() {
+                        if let Some(func) =
+                            self.imports_by_any.get(&name.to_ascii_lowercase()).copied()
+                        {
+                            resolved = Some(func);
+                        }
+                    }
                 }
             } else if let Some(ordinal) = import.ordinal {
                 if let Some(func) = self
@@ -125,6 +147,17 @@ impl Vm {
                     .copied()
                 {
                     resolved = Some(func);
+                } else {
+                    for alias in import_module_aliases(&import.module) {
+                        if let Some(func) = self
+                            .imports_by_ordinal
+                            .get(&import_ordinal_key(alias, ordinal))
+                            .copied()
+                        {
+                            resolved = Some(func);
+                            break;
+                        }
+                    }
                 }
             }
             if resolved.is_none() {
@@ -199,6 +232,35 @@ impl Vm {
         Some(addr)
     }
 
+    fn resolve_import_data(&mut self, module: &str, name: &str) -> Option<u32> {
+        let name_lower = name.to_ascii_lowercase();
+        match name_lower.as_str() {
+            "_commode" | "_fmode" | "_acmdln" => {}
+            _ => return None,
+        }
+        let key = format!("data:{}!{}", module.to_ascii_lowercase(), name_lower);
+        if let Some(addr) = self.dynamic_imports.get(&key) {
+            return Some(*addr);
+        }
+        let addr = match name_lower.as_str() {
+            "_commode" | "_fmode" => self.alloc_bytes(&0u32.to_le_bytes(), 4).ok()?,
+            "_acmdln" => {
+                let line = self
+                    .env_value("PE_VM_COMMAND_LINE")
+                    .or_else(|| self.env_value("PE_VM_CMDLINE"))
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "pe_vm.exe".to_string());
+                let mut bytes = line.into_bytes();
+                bytes.push(0);
+                let str_ptr = self.alloc_bytes(&bytes, 1).ok()?;
+                self.alloc_bytes(&str_ptr.to_le_bytes(), 4).ok()?
+            }
+            _ => return None,
+        };
+        self.dynamic_imports.insert(key, addr);
+        Some(addr)
+    }
+
     pub(crate) fn try_call_import(&mut self, addr: u32, return_eip: u32) -> Result<bool, VmError> {
         if let Some(host) = self.imports_by_iat.get(&addr).copied() {
             if std::env::var("PE_VM_TRACE_IMPORTS").is_ok() {
@@ -248,4 +310,11 @@ fn import_key(module: &str, name: &str) -> String {
 
 fn import_ordinal_key(module: &str, ordinal: u16) -> String {
     format!("{}!#{}", module.to_ascii_lowercase(), ordinal)
+}
+
+fn import_module_aliases(module: &str) -> &'static [&'static str] {
+    match module.to_ascii_lowercase().as_str() {
+        "msvcr120.dll" | "msvcr120" => &["msvcr100.dll"],
+        _ => &[],
+    }
 }

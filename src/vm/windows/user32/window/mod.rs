@@ -12,6 +12,30 @@ mod window_ops;
 
 use crate::vm::Vm;
 
+pub(crate) fn dispatch_dialog_message(
+    vm: &mut Vm,
+    hwnd: u32,
+    msg: u32,
+    wparam: u32,
+    lparam: u32,
+) -> Option<u32> {
+    dialog::dispatch_dialog_message(vm, hwnd, msg, wparam, lparam)
+}
+
+pub(crate) fn dispatch_control_message(
+    vm: &mut Vm,
+    hwnd: u32,
+    msg: u32,
+    wparam: u32,
+    lparam: u32,
+) -> Option<u32> {
+    dialog::dispatch_control_message(vm, hwnd, msg, wparam, lparam)
+}
+
+pub(crate) fn window_proc_for_hwnd(hwnd: u32) -> Option<u32> {
+    window_ops::window_proc_for_hwnd(hwnd)
+}
+
 pub fn register(vm: &mut Vm) {
     window_ops::register(vm);
     dialog::register(vm);

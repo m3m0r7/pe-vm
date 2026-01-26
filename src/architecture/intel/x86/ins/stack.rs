@@ -2,7 +2,7 @@
 
 use crate::vm::{Vm, VmError, REG_EBP, REG_ESP};
 
-use super::core::{decode_modrm, pack_eflags, read_rm32, write_rm32, ModRm, Prefixes};
+use super::core::{decode_modrm, pack_eflags, read_rm32, unpack_eflags, write_rm32, ModRm, Prefixes};
 
 pub(crate) fn push_reg(vm: &mut Vm, cursor: u32, _prefixes: Prefixes) -> Result<(), VmError> {
     let opcode = vm.read_u8(cursor)?;
@@ -56,6 +56,13 @@ pub(crate) fn push_rm32(vm: &mut Vm, modrm: &ModRm, prefixes: Prefixes) -> Resul
 pub(crate) fn pushfd(vm: &mut Vm, cursor: u32, _prefixes: Prefixes) -> Result<(), VmError> {
     let flags = pack_eflags(vm);
     vm.push(flags)?;
+    vm.set_eip(cursor + 1);
+    Ok(())
+}
+
+pub(crate) fn popfd(vm: &mut Vm, cursor: u32, _prefixes: Prefixes) -> Result<(), VmError> {
+    let flags = vm.pop()?;
+    unpack_eflags(vm, flags);
     vm.set_eip(cursor + 1);
     Ok(())
 }

@@ -1,5 +1,4 @@
 use crate::vm::Vm;
-use crate::vm_args;
 
 use super::helpers::{now_parts, read_system_time, write_utf16, SystemTimeParts};
 

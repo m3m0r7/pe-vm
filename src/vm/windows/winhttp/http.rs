@@ -3,7 +3,6 @@
 use crate::vm::windows::wininet::send_http_request;
 use crate::vm::windows::wininet::trace::trace_net;
 use crate::vm::Vm;
-use crate::vm_args;
 
 use super::store::{alloc_handle, remove_handle, store};
 use super::types::{Connection, Request, Session, WinHttpHandle};
@@ -116,7 +115,7 @@ pub(super) fn winhttp_send_request(vm: &mut Vm, stack_ptr: u32) -> u32 {
             "WinHttpSendRequest optional_ptr=0x{optional_ptr:08X} optional_len={optional_len}"
         ));
     }
-    let body = read_optional_bytes(vm, optional_ptr, optional_len as usize);
+    let body = read_optional_bytes(vm, optional_ptr, optional_len);
 
     let (method, path, host, port, user_agent, secure, headers) = {
         let guard = store().lock().expect("winhttp store");
@@ -166,17 +165,27 @@ pub(super) fn winhttp_send_request(vm: &mut Vm, stack_ptr: u32) -> u32 {
         return 0;
     }
 
+    let (connect_host, connect_port, connect_secure) =
+        resolve_connect_target(vm, &host, port, secure);
+    if std::env::var("PE_VM_TRACE_NET").is_ok()
+        && (connect_host != host || connect_port != port || connect_secure != secure)
+    {
+        trace_net(&format!(
+            "WinHttpSendRequest connect_host={connect_host} connect_port={connect_port} secure={connect_secure}"
+        ));
+    }
+
     let host_header = host_header_value(&host, port, secure);
     let headers = ensure_host_header(&headers, &host_header);
     let response = match send_http_request(
-        &host,
-        port,
+        &connect_host,
+        connect_port,
         &method,
         &path,
         &user_agent,
         &headers,
         &body,
-        secure,
+        connect_secure,
     ) {
         Ok(response) => response,
         Err(_) => {
@@ -268,7 +277,7 @@ fn read_optional_wide_string(vm: &Vm, ptr: u32, len: u32) -> String {
     }
     let mut units = Vec::with_capacity(len as usize);
     for i in 0..len {
-        let unit = vm.read_u16(ptr.wrapping_add((i as u32) * 2)).unwrap_or(0);
+        let unit = vm.read_u16(ptr.wrapping_add(i * 2)).unwrap_or(0);
         if unit == 0 {
             break;
         }
@@ -277,10 +286,27 @@ fn read_optional_wide_string(vm: &Vm, ptr: u32, len: u32) -> String {
     String::from_utf16_lossy(&units)
 }
 
-fn read_optional_bytes(vm: &Vm, ptr: u32, len: usize) -> Vec<u8> {
+fn read_optional_bytes(vm: &Vm, ptr: u32, len: u32) -> Vec<u8> {
     if ptr == 0 || len == 0 {
         return Vec::new();
     }
+    if len == u32::MAX {
+        let mut bytes = Vec::new();
+        let mut cursor = ptr;
+        for _ in 0..0x10000 {
+            let value = match vm.read_u8(cursor) {
+                Ok(value) => value,
+                Err(_) => break,
+            };
+            if value == 0 {
+                break;
+            }
+            bytes.push(value);
+            cursor = cursor.wrapping_add(1);
+        }
+        return bytes;
+    }
+    let len = len as usize;
     let mut bytes = Vec::with_capacity(len);
     for offset in 0..len {
         if let Ok(value) = vm.read_u8(ptr.wrapping_add(offset as u32)) {
@@ -364,4 +390,34 @@ fn host_header_value(host: &str, port: u16, secure: bool) -> String {
     } else {
         format!("{host}:{port}")
     }
+}
+
+fn resolve_connect_target(vm: &Vm, host: &str, port: u16, secure: bool) -> (String, u16, bool) {
+    let mut connect_host = host.to_string();
+    let mut connect_port = port;
+    let mut connect_secure = secure;
+    let Some(sandbox) = vm.config().sandbox_config() else {
+        return (connect_host, connect_port, connect_secure);
+    };
+    let Some(override_host) = sandbox.network_host_override(host) else {
+        return (connect_host, connect_port, connect_secure);
+    };
+    let (mut override_host, override_secure) = parse_host(override_host);
+    let mut override_port = None;
+    if let Some((host_part, port_str)) = override_host.rsplit_once(':') {
+        if let Ok(parsed) = port_str.parse::<u16>() {
+            override_host = host_part.to_string();
+            if parsed > 0 {
+                override_port = Some(parsed);
+            }
+        }
+    }
+    if !override_host.is_empty() {
+        connect_host = override_host;
+        if let Some(port_override) = override_port {
+            connect_port = port_override;
+        }
+        connect_secure = connect_secure || override_secure || connect_port == 443;
+    }
+    (connect_host, connect_port, connect_secure)
 }

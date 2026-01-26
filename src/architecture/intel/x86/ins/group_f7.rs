@@ -30,7 +30,7 @@ pub(crate) fn exec(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), V
             vm.set_reg32(REG_EAX, result as u32);
             vm.set_reg32(REG_EDX, (result >> 32) as u32);
             let overflow = (result >> 32) != 0;
-            vm.set_flags(vm.zf(), vm.sf(), overflow, overflow);
+            vm.set_flags(vm.zf(), vm.sf(), overflow, overflow, vm.pf());
             vm.set_eip(cursor + 1 + modrm.len as u32);
         }
         5 => {
@@ -47,7 +47,7 @@ pub(crate) fn exec(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), V
                 0
             };
             let overflow = high != sign_ext;
-            vm.set_flags(vm.zf(), vm.sf(), overflow, overflow);
+            vm.set_flags(vm.zf(), vm.sf(), overflow, overflow, vm.pf());
             vm.set_eip(cursor + 1 + modrm.len as u32);
         }
         6 => {

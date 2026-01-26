@@ -112,6 +112,9 @@ pub(crate) enum Opcode {
     PopEsi = 0x5E,
     PopEdi = 0x5F,
 
+    // BOUND
+    Bound = 0x62,
+
     // PUSH/IMUL immediates
     PushImm32 = 0x68,
     ImulRm32Imm32 = 0x69,
@@ -173,10 +176,11 @@ pub(crate) enum Opcode {
     XchgEaxEsi = 0x96,
     XchgEaxEdi = 0x97,
 
-    // CDQ, FWAIT, PUSHFD
+    // CDQ, FWAIT, PUSHFD, POPFD
     Cdq = 0x99,
     Fwait = 0x9B,
     Pushfd = 0x9C,
+    Popfd = 0x9D,
 
     // MOV with memory offset
     MovMoffsToAl = 0xA0,
@@ -191,6 +195,8 @@ pub(crate) enum Opcode {
     TestEaxImm32 = 0xA9,
     Stosb = 0xAA,
     Stosd = 0xAB,
+    Lodsb = 0xAC,
+    Lodsd = 0xAD,
     Scasb = 0xAE,
     Scasd = 0xAF,
 
@@ -445,10 +451,11 @@ impl Opcode {
             0x96 => Some(Self::XchgEaxEsi),
             0x97 => Some(Self::XchgEaxEdi),
 
-            // CDQ, FWAIT, PUSHFD
+            // CDQ, FWAIT, PUSHFD, POPFD
             0x99 => Some(Self::Cdq),
             0x9B => Some(Self::Fwait),
             0x9C => Some(Self::Pushfd),
+            0x9D => Some(Self::Popfd),
 
             // MOV moffs
             0xA0 => Some(Self::MovMoffsToAl),
@@ -463,6 +470,8 @@ impl Opcode {
             0xA9 => Some(Self::TestEaxImm32),
             0xAA => Some(Self::Stosb),
             0xAB => Some(Self::Stosd),
+            0xAC => Some(Self::Lodsb),
+            0xAD => Some(Self::Lodsd),
             0xAE => Some(Self::Scasb),
             0xAF => Some(Self::Scasd),
 
@@ -584,6 +593,7 @@ impl Opcode {
 
     /// Check if this is a XCHG EAX, reg instruction
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn is_xchg_eax_reg(self) -> bool {
         let byte = self as u8;
         (0x91..=0x97).contains(&byte)
@@ -642,16 +652,35 @@ pub(crate) enum ExtendedOpcode {
     MovupsToXmm = 0x10,
     MovupsFromXmm = 0x11,
     MovlpsFromXmm = 0x13,
+    Cvtsi2ss = 0x2A,
+    Cvttss2si = 0x2C,
+    MovapsToXmm = 0x28,
+    MovapsFromXmm = 0x29,
+    Comiss = 0x2F,
+    Ucomiss = 0x2E,
     Xorps = 0x57,
+    Addps = 0x58,
+    Mulps = 0x59,
+    Subps = 0x5C,
     Punpcklbw = 0x60,
     Punpcklwd = 0x61,
+    Punpckldq = 0x62,
+    Pcmpgtd = 0x66,
     MovdToXmm = 0x6E,
     Movdqa = 0x6F,
     Pshufd = 0x70,
+    PshiftImm = 0x73,
     MovdFromXmm = 0x7E,
     Movdqu = 0x7F,
+    Cmpps = 0xC2,
     Movq = 0xD6,
+    Pand = 0xDB,
+    Pandn = 0xDF,
+    Por = 0xEB,
+    Psllq = 0xF3,
+    Psubq = 0xFB,
     Pxor = 0xEF,
+    Psrlq = 0xD3,
 
     // Conditional jumps (Jcc rel32)
     Jo = 0x80,
@@ -736,15 +765,34 @@ impl ExtendedOpcode {
             0x10 => Some(Self::MovupsToXmm),
             0x11 => Some(Self::MovupsFromXmm),
             0x13 => Some(Self::MovlpsFromXmm),
+            0x2A => Some(Self::Cvtsi2ss),
+            0x2C => Some(Self::Cvttss2si),
+            0x28 => Some(Self::MovapsToXmm),
+            0x29 => Some(Self::MovapsFromXmm),
+            0x2E => Some(Self::Ucomiss),
+            0x2F => Some(Self::Comiss),
             0x57 => Some(Self::Xorps),
+            0x58 => Some(Self::Addps),
+            0x59 => Some(Self::Mulps),
+            0x5C => Some(Self::Subps),
             0x60 => Some(Self::Punpcklbw),
             0x61 => Some(Self::Punpcklwd),
+            0x62 => Some(Self::Punpckldq),
+            0x66 => Some(Self::Pcmpgtd),
             0x6E => Some(Self::MovdToXmm),
             0x6F => Some(Self::Movdqa),
             0x70 => Some(Self::Pshufd),
+            0x73 => Some(Self::PshiftImm),
             0x7E => Some(Self::MovdFromXmm),
             0x7F => Some(Self::Movdqu),
+            0xC2 => Some(Self::Cmpps),
+            0xD3 => Some(Self::Psrlq),
             0xD6 => Some(Self::Movq),
+            0xDB => Some(Self::Pand),
+            0xDF => Some(Self::Pandn),
+            0xEB => Some(Self::Por),
+            0xF3 => Some(Self::Psllq),
+            0xFB => Some(Self::Psubq),
             0xEF => Some(Self::Pxor),
 
             // Jcc rel32
@@ -823,16 +871,37 @@ impl ExtendedOpcode {
     pub(crate) fn is_sse(self) -> bool {
         matches!(
             self,
-            Self::MovlpsFromXmm
+            Self::MovupsToXmm
+                | Self::MovupsFromXmm
+                | Self::MovlpsFromXmm
+                | Self::Cvtsi2ss
+                | Self::Cvttss2si
+                | Self::MovapsToXmm
+                | Self::MovapsFromXmm
+                | Self::Comiss
+                | Self::Ucomiss
                 | Self::Xorps
+                | Self::Addps
+                | Self::Mulps
+                | Self::Subps
                 | Self::Punpcklbw
                 | Self::Punpcklwd
+                | Self::Punpckldq
+                | Self::Pcmpgtd
                 | Self::MovdToXmm
                 | Self::Movdqa
                 | Self::Pshufd
+                | Self::PshiftImm
                 | Self::MovdFromXmm
                 | Self::Movdqu
+                | Self::Cmpps
+                | Self::Psrlq
                 | Self::Movq
+                | Self::Pand
+                | Self::Pandn
+                | Self::Por
+                | Self::Psllq
+                | Self::Psubq
                 | Self::Pxor
         )
     }
@@ -856,16 +925,37 @@ pub(crate) fn supported_extended_opcodes() -> Vec<u8> {
         ExtendedOpcode::Xgetbv as u8,
         ExtendedOpcode::Cpuid as u8,
         ExtendedOpcode::Nop as u8,
+        ExtendedOpcode::MovupsToXmm as u8,
+        ExtendedOpcode::MovupsFromXmm as u8,
         ExtendedOpcode::MovlpsFromXmm as u8,
+        ExtendedOpcode::Cvtsi2ss as u8,
+        ExtendedOpcode::Cvttss2si as u8,
+        ExtendedOpcode::MovapsToXmm as u8,
+        ExtendedOpcode::MovapsFromXmm as u8,
+        ExtendedOpcode::Comiss as u8,
+        ExtendedOpcode::Ucomiss as u8,
         ExtendedOpcode::Xorps as u8,
+        ExtendedOpcode::Addps as u8,
+        ExtendedOpcode::Mulps as u8,
+        ExtendedOpcode::Subps as u8,
         ExtendedOpcode::Punpcklbw as u8,
         ExtendedOpcode::Punpcklwd as u8,
+        ExtendedOpcode::Punpckldq as u8,
+        ExtendedOpcode::Pcmpgtd as u8,
         ExtendedOpcode::MovdToXmm as u8,
         ExtendedOpcode::Movdqa as u8,
         ExtendedOpcode::Pshufd as u8,
+        ExtendedOpcode::PshiftImm as u8,
         ExtendedOpcode::MovdFromXmm as u8,
         ExtendedOpcode::Movdqu as u8,
+        ExtendedOpcode::Cmpps as u8,
+        ExtendedOpcode::Psrlq as u8,
         ExtendedOpcode::Movq as u8,
+        ExtendedOpcode::Pand as u8,
+        ExtendedOpcode::Pandn as u8,
+        ExtendedOpcode::Por as u8,
+        ExtendedOpcode::Psllq as u8,
+        ExtendedOpcode::Psubq as u8,
         ExtendedOpcode::Pxor as u8,
         ExtendedOpcode::Imul as u8,
         ExtendedOpcode::Cmpxchg as u8,
@@ -989,7 +1079,11 @@ mod tests {
 
     #[test]
     fn test_extended_from_byte_sse() {
-        let sse_opcodes = [0x57, 0x60, 0x61, 0x6E, 0x6F, 0x70, 0x7E, 0x7F, 0xD6, 0xEF];
+        let sse_opcodes = [
+            0x10, 0x11, 0x13, 0x2A, 0x2C, 0x28, 0x29, 0x57, 0x58, 0x59, 0x5C, 0x60,
+            0x61, 0x62, 0x66, 0x6E, 0x6F, 0x70, 0x73, 0x7E, 0x7F, 0xC2, 0xD3, 0xD6,
+            0xDB, 0xDF, 0xEB, 0xEF, 0xF3, 0xFB,
+        ];
         for byte in sse_opcodes {
             let opcode = ExtendedOpcode::from_byte(byte);
             assert!(opcode.is_some(), "SSE 0x{byte:02X} should be valid");

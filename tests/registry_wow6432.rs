@@ -8,16 +8,14 @@ use pe_vm::windows::{get_registry, get_registry_mut};
 use pe_vm::{Architecture, Os, Vm, VmConfig};
 
 fn create_x86_vm() -> Vm {
-    let config = VmConfig::from_default_settings()
-        .unwrap()
+    let config = VmConfig::new()
         .os(Os::Windows)
         .architecture(Architecture::X86);
     Vm::new(config).unwrap()
 }
 
 fn create_x64_vm() -> Vm {
-    let config = VmConfig::from_default_settings()
-        .unwrap()
+    let config = VmConfig::new()
         .os(Os::Windows)
         .architecture(Architecture::X86_64);
     Vm::new(config).unwrap()

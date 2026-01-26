@@ -1,14 +1,57 @@
-use crate::define_stub_fn;
 use crate::vm::windows::user32::DLL_NAME;
 use crate::vm::Vm;
-use crate::vm_args;
 
 use super::constants::DUMMY_HDC;
 
-define_stub_fn!(DLL_NAME, release_dc, 1);
-define_stub_fn!(DLL_NAME, end_paint, 1);
-define_stub_fn!(DLL_NAME, create_accelerator_table_a, 1);
-define_stub_fn!(DLL_NAME, destroy_accelerator_table, 1);
+fn release_dc(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (hwnd, hdc) = vm_args!(vm, stack_ptr; u32, u32);
+    if std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!(
+            "[pe_vm] ReleaseDC hwnd=0x{hwnd:08X} hdc=0x{hdc:08X}"
+        );
+    }
+    if hwnd == 0 || hdc == 0 {
+        return 0;
+    }
+    1
+}
+
+fn end_paint(_vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (hwnd, ps_ptr) = vm_args!(_vm, stack_ptr; u32, u32);
+    if std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!(
+            "[pe_vm] EndPaint hwnd=0x{hwnd:08X} ps=0x{ps_ptr:08X}"
+        );
+    }
+    if hwnd == 0 || ps_ptr == 0 {
+        return 0;
+    }
+    1
+}
+
+fn create_accelerator_table_a(_vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (accel_ptr, count) = vm_args!(_vm, stack_ptr; u32, i32);
+    if std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!(
+            "[pe_vm] CreateAcceleratorTableA accel=0x{accel_ptr:08X} count={count}"
+        );
+    }
+    if accel_ptr == 0 || count <= 0 {
+        return 0;
+    }
+    1
+}
+
+fn destroy_accelerator_table(_vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (haccel,) = vm_args!(_vm, stack_ptr; u32);
+    if std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] DestroyAcceleratorTable haccel=0x{haccel:08X}");
+    }
+    if haccel == 0 {
+        return 0;
+    }
+    1
+}
 
 pub(super) fn register(vm: &mut Vm) {
     vm.register_import_stdcall(DLL_NAME, "GetDC", crate::vm::stdcall_args(1), get_dc);

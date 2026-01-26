@@ -1,7 +1,6 @@
 //! File mapping API stubs (CreateFileMappingA, MapViewOfFile, etc.)
 
 use crate::vm::Vm;
-use crate::vm_args;
 
 use super::constants::INVALID_HANDLE_VALUE;
 

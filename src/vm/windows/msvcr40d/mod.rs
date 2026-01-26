@@ -1,7 +1,6 @@
 //! Minimal MSVCR40D.dll stubs needed by legacy DLLs.
 
 use crate::vm::Vm;
-use crate::vm_args;
 
 pub const DLL_NAME: &str = "MSVCR40D.dll";
 
@@ -250,12 +249,10 @@ fn sprintf(vm: &mut Vm, stack_ptr: u32) -> u32 {
             let marker = chars.next().unwrap_or(' ');
             if marker == 'l' && matches!(chars.peek(), Some('l')) {
                 chars.next();
-            } else if marker == 'I' {
-                if matches!(chars.peek(), Some('6')) {
+            } else if marker == 'I' && matches!(chars.peek(), Some('6')) {
+                chars.next();
+                if matches!(chars.peek(), Some('4')) {
                     chars.next();
-                    if matches!(chars.peek(), Some('4')) {
-                        chars.next();
-                    }
                 }
             }
         }

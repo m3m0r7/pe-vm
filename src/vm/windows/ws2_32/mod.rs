@@ -14,6 +14,7 @@ enum Ws2Ord {
     Htons = 9,
     IoctlSocket = 10,
     InetAddr = 11,
+    InetNtoa = 12,
     Listen = 13,
     Recv = 16,
     Select = 18,
@@ -195,6 +196,12 @@ fn register_ws2_32(vm: &mut Vm) {
         Ws2Ord::InetAddr as u16,
         crate::vm::stdcall_args(1),
         socket::inet_addr,
+    );
+    vm.register_import_ordinal_stdcall(
+        dll,
+        Ws2Ord::InetNtoa as u16,
+        crate::vm::stdcall_args(1),
+        socket::inet_ntoa,
     );
     vm.register_import_ordinal_stdcall(
         dll,

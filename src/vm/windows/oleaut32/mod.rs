@@ -24,7 +24,9 @@ use bstr::{
 };
 use convert::{var_bstr_cat, var_ui4_from_str};
 use property::{ole_create_font_indirect, ole_create_property_frame};
-use safearray::{safe_array_access_data, safe_array_create, safe_array_unaccess_data};
+use safearray::{
+    safe_array_access_data, safe_array_create, safe_array_destroy, safe_array_unaccess_data,
+};
 use time::{system_time_to_variant_time, variant_time_to_system_time};
 use typelib_api::{load_reg_type_lib, load_type_lib, register_type_lib, unregister_type_lib};
 use variant::{variant_change_type, variant_clear, variant_copy, variant_init};
@@ -111,6 +113,7 @@ pub fn register(vm: &mut Vm) {
 
     // SafeArray stubs.
     vm.register_import_ordinal_stdcall(DLL_NAME, 15, 12, safe_array_create);
+    vm.register_import_ordinal_stdcall(DLL_NAME, 16, 4, safe_array_destroy);
     vm.register_import_ordinal_stdcall(DLL_NAME, 23, 8, safe_array_access_data);
     vm.register_import_ordinal_stdcall(DLL_NAME, 24, 4, safe_array_unaccess_data);
 
@@ -119,6 +122,12 @@ pub fn register(vm: &mut Vm) {
         "SafeArrayCreate",
         crate::vm::stdcall_args(3),
         safe_array_create,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "SafeArrayDestroy",
+        crate::vm::stdcall_args(1),
+        safe_array_destroy,
     );
     vm.register_import_stdcall(
         DLL_NAME,

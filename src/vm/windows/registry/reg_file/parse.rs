@@ -186,7 +186,7 @@ fn is_complete_quoted_value(value_raw: &str) -> bool {
             break;
         }
     }
-    backslashes % 2 == 0
+    backslashes.is_multiple_of(2)
 }
 
 struct PendingValue {

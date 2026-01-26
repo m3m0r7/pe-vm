@@ -32,6 +32,7 @@ pub struct VmConfig {
     paths: PathMapping,
     font_path: Option<String>,
     execution_limit: u64,
+    heap_size: usize,
     sandbox: Option<SandboxConfig>,
     bypass: BypassSettings,
     renderer: Renderer,
@@ -46,6 +47,7 @@ impl VmConfig {
             paths: PathMapping::new(),
             font_path: None,
             execution_limit: 1_000_000,
+            heap_size: 0x800000,
             sandbox: None,
             bypass: BypassSettings::default(),
             renderer: Renderer::default(),
@@ -126,6 +128,17 @@ impl VmConfig {
         self.execution_limit
     }
 
+    pub fn heap_size(self, size: u64) -> Self {
+        let mut config = self;
+        let max = usize::MAX as u64;
+        config.heap_size = size.min(max) as usize;
+        config
+    }
+
+    pub fn heap_size_value(&self) -> usize {
+        self.heap_size
+    }
+
     pub fn sandbox(self, sandbox: SandboxConfig) -> Self {
         let mut config = self;
         config.sandbox = Some(sandbox);
@@ -172,14 +185,16 @@ impl Default for VmConfig {
 #[derive(Debug, Clone)]
 pub struct SandboxConfig {
     network_enabled: bool,
-    network_fallback_host: Option<String>,
+    network_redirect_host: Option<String>,
+    network_host_overrides: std::collections::HashMap<String, String>,
 }
 
 impl SandboxConfig {
     pub fn new() -> Self {
         Self {
             network_enabled: false,
-            network_fallback_host: None,
+            network_redirect_host: None,
+            network_host_overrides: std::collections::HashMap::new(),
         }
     }
 
@@ -187,14 +202,14 @@ impl SandboxConfig {
         let mut config = self;
         config.network_enabled = true;
         let host = host.into();
-        config.network_fallback_host = if host.is_empty() { None } else { Some(host) };
+        config.network_redirect_host = if host.is_empty() { None } else { Some(host) };
         config
     }
 
     pub fn disable_network(self) -> Self {
         let mut config = self;
         config.network_enabled = false;
-        config.network_fallback_host = None;
+        config.network_redirect_host = None;
         config
     }
 
@@ -202,8 +217,21 @@ impl SandboxConfig {
         self.network_enabled
     }
 
-    pub fn network_fallback_host(&self) -> Option<&str> {
-        self.network_fallback_host.as_deref()
+    pub fn network_redirect_host(&self) -> Option<&str> {
+        self.network_redirect_host.as_deref()
+    }
+
+    pub fn with_network_host_overrides(
+        mut self,
+        overrides: std::collections::HashMap<String, String>,
+    ) -> Self {
+        self.network_host_overrides = overrides;
+        self
+    }
+
+    pub fn network_host_override(&self, host: &str) -> Option<&str> {
+        let key = host.trim().to_ascii_lowercase();
+        self.network_host_overrides.get(&key).map(String::as_str)
     }
 }
 

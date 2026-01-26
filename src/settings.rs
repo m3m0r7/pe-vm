@@ -91,6 +91,8 @@ struct VmSettings {
     architecture: Option<Architecture>,
     registry_paths: Vec<String>,
     renderer: Option<Renderer>,
+    execution_limit: Option<u64>,
+    heap_size: Option<u64>,
     paths: PathMapping,
 }
 
@@ -116,6 +118,8 @@ struct BypassSectionRaw {
 struct VmSectionRaw {
     properties: Option<VmPropertiesRaw>,
     renderer: Option<String>,
+    execution_limit: Option<u64>,
+    heap_size: Option<u64>,
     paths: Option<YamlValue>,
 }
 
@@ -123,7 +127,7 @@ struct VmSectionRaw {
 struct VmPropertiesRaw {
     os: Option<String>,
     architecture: Option<String>,
-    path: Option<RegistryPathRaw>,
+    registry_paths: Option<RegistryPathRaw>,
 }
 
 #[derive(Deserialize)]
@@ -193,12 +197,17 @@ pub(crate) fn apply_vm_settings(
     if let Some(renderer) = settings.vm.renderer {
         config = config.renderer(renderer);
     }
-    let mut paths = if config.paths_ref().is_empty() {
-        default_path_mapping()
-    } else {
-        config.paths_ref().clone()
-    };
+    if let Some(limit) = settings.vm.execution_limit {
+        config = config.execution_limit(limit);
+    }
+    if let Some(size) = settings.vm.heap_size {
+        config = config.heap_size(size);
+    }
+    let mut paths = config.paths_ref().clone();
     apply_settings_paths(&mut paths, settings);
+    if paths.is_empty() {
+        paths = default_path_mapping();
+    }
     if !paths.is_empty() {
         config = config.paths(paths);
     }
@@ -246,8 +255,8 @@ impl Settings {
                 if let Some(architecture) = properties.architecture {
                     settings.vm.architecture = Some(parse_architecture(&architecture)?);
                 }
-                if let Some(path) = properties.path {
-                    settings.vm.registry_paths = match path {
+                if let Some(paths) = properties.registry_paths {
+                    settings.vm.registry_paths = match paths {
                         RegistryPathRaw::Single(path) => vec![path],
                         RegistryPathRaw::Multiple(paths) => paths,
                     };
@@ -255,6 +264,12 @@ impl Settings {
             }
             if let Some(renderer) = vm.renderer {
                 settings.vm.renderer = Some(parse_renderer(&renderer)?);
+            }
+            if let Some(limit) = vm.execution_limit {
+                settings.vm.execution_limit = Some(limit);
+            }
+            if let Some(size) = vm.heap_size {
+                settings.vm.heap_size = Some(size);
             }
             if let Some(paths) = vm.paths {
                 settings.vm.paths = parse_paths(&paths);
@@ -294,6 +309,12 @@ impl Settings {
         if other.vm.renderer.is_some() {
             self.vm.renderer = other.vm.renderer;
         }
+        if other.vm.execution_limit.is_some() {
+            self.vm.execution_limit = other.vm.execution_limit;
+        }
+        if other.vm.heap_size.is_some() {
+            self.vm.heap_size = other.vm.heap_size;
+        }
         merge_paths(&mut self.vm.paths, &other.vm.paths);
         merge_paths(&mut self.pe.paths, &other.pe.paths);
         if other.sandbox.is_some() {
@@ -308,6 +329,8 @@ impl Settings {
         self.vm.os.is_none()
             && self.vm.architecture.is_none()
             && self.vm.registry_paths.is_empty()
+            && self.vm.execution_limit.is_none()
+            && self.vm.heap_size.is_none()
             && self.vm.paths.is_empty()
             && self.pe.paths.is_empty()
             && self.sandbox.is_none()
@@ -405,15 +428,36 @@ fn parse_sandbox_map(map: &serde_yaml::Mapping) -> Option<SandboxConfig> {
 fn parse_network(value: &YamlValue) -> SandboxConfig {
     match value {
         YamlValue::Mapping(map) => {
-            let fallback = map
-                .get(YamlValue::String("fallback_host".to_string()))
+            let redirect = map
+                .get(YamlValue::String("redirect_host".to_string()))
                 .and_then(|value| value.as_str())
                 .unwrap_or("");
-            SandboxConfig::new().enable_network(fallback)
+            let overrides = parse_host_overrides(map.get(YamlValue::String("hosts".to_string())));
+            SandboxConfig::new()
+                .enable_network(redirect)
+                .with_network_host_overrides(overrides)
         }
         YamlValue::String(host) => SandboxConfig::new().enable_network(host),
         _ => SandboxConfig::new().enable_network(""),
     }
+}
+
+fn parse_host_overrides(value: Option<&YamlValue>) -> HashMap<String, String> {
+    let mut overrides = HashMap::new();
+    let Some(YamlValue::Mapping(map)) = value else {
+        return overrides;
+    };
+    for (key, value) in map {
+        let Some(key) = key.as_str() else { continue };
+        let Some(value) = value.as_str() else { continue };
+        let key = key.trim();
+        let value = value.trim();
+        if key.is_empty() || value.is_empty() {
+            continue;
+        }
+        overrides.insert(key.to_ascii_lowercase(), value.to_string());
+    }
+    overrides
 }
 
 fn load_registry(path: &str) -> Result<windows::registry::Registry, VmError> {

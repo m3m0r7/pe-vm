@@ -2,10 +2,8 @@
 
 pub const DLL_NAME: &str = "VERSION.dll";
 
-use crate::define_stub_fn;
 use crate::vm::windows::check_stub;
 use crate::vm::Vm;
-use crate::vm_args;
 
 define_stub_fn!(DLL_NAME, get_file_version_info_a, 0);
 define_stub_fn!(DLL_NAME, ver_query_value_a, 0);

@@ -29,6 +29,7 @@ impl Vm {
             let _ = std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
+                .truncate(true)
                 .open(path);
         }
         if truncate {
@@ -99,6 +100,31 @@ impl Vm {
         std::fs::remove_file(host_path).is_ok()
     }
 
+    pub fn set_file_times_for_guest_path(
+        &mut self,
+        guest_path: &str,
+        creation: u64,
+        access: u64,
+        write: u64,
+    ) -> bool {
+        if guest_path.trim().is_empty() {
+            return false;
+        }
+        let host_path = self.map_path(guest_path);
+        if host_path.is_empty() {
+            return false;
+        }
+        self.file_times.insert(
+            host_path,
+            FileTimes {
+                creation,
+                access,
+                write,
+            },
+        );
+        true
+    }
+
     pub(crate) fn file_read(&mut self, handle: u32, len: usize) -> Option<Vec<u8>> {
         let file = self.file_handles.get(&handle)?;
         if !file.readable {
@@ -106,7 +132,7 @@ impl Vm {
         }
         let path = file.path.clone();
         let cursor = file.cursor;
-        let (start, end, chunk) = {
+        let (_start, end, chunk) = {
             let data = self.virtual_files.get(&path)?;
             let start = cursor.min(data.len());
             let end = (start + len).min(data.len());
@@ -240,10 +266,7 @@ impl Vm {
         }
     }
 
-    fn ensure_file_times(&mut self, host_path: &str) {
-        if self.file_times.contains_key(host_path) {
-            return;
-        }
+    pub(crate) fn compute_file_times(&self, host_path: &str) -> FileTimes {
         let mut creation = filetime_now();
         let mut access = creation;
         let mut write = creation;
@@ -258,14 +281,19 @@ impl Vm {
                 access = filetime_from_system_time(accessed);
             }
         }
-        self.file_times.insert(
-            host_path.to_string(),
-            FileTimes {
-                creation,
-                access,
-                write,
-            },
-        );
+        FileTimes {
+            creation,
+            access,
+            write,
+        }
+    }
+
+    fn ensure_file_times(&mut self, host_path: &str) {
+        if self.file_times.contains_key(host_path) {
+            return;
+        }
+        let times = self.compute_file_times(host_path);
+        self.file_times.insert(host_path.to_string(), times);
     }
 
     fn touch_access_time(&mut self, host_path: &str) {

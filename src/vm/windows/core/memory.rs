@@ -1,4 +1,5 @@
 use crate::pe::PeFile;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::modules::module_name_from_pe;
 use crate::vm::state::LoadedModule;
@@ -21,18 +22,36 @@ impl Vm {
     pub fn load_image(&mut self, pe: &PeFile, image: &[u8]) -> Result<(), VmError> {
         let mut loaded = pe.load_image(image, None)?;
         let fs_size = 0x1000usize;
-        let heap_size = 0x200000usize;
-        let stack_size = 0x100000usize;
+        let heap_size = self.config.heap_size_value();
+        let stack_size = 0x200000usize;
+        let stack_guard = 0x1000usize;
         let image_size = loaded.memory.len();
         let fs_start = image_size;
-        let heap_start = fs_start + fs_size;
-        let heap_end = heap_start + heap_size;
+        let heap_start = fs_start
+            .checked_add(fs_size)
+            .ok_or(VmError::OutOfMemory)?;
+        let heap_end = heap_start
+            .checked_add(heap_size)
+            .ok_or(VmError::OutOfMemory)?;
+        let stack_top_offset = heap_end
+            .checked_add(stack_size)
+            .ok_or(VmError::OutOfMemory)?;
+        let total_size = stack_top_offset
+            .checked_add(stack_guard)
+            .ok_or(VmError::OutOfMemory)?;
 
-        loaded
-            .memory
-            .resize(image_size + fs_size + heap_size + stack_size, 0);
         let base = loaded.base;
-        let stack_top = base + loaded.memory.len() as u32;
+        let stack_top_offset_u32 =
+            u32::try_from(stack_top_offset).map_err(|_| VmError::OutOfMemory)?;
+        let fs_start_u32 = u32::try_from(fs_start).map_err(|_| VmError::OutOfMemory)?;
+        let stack_top = base
+            .checked_add(stack_top_offset_u32)
+            .ok_or(VmError::OutOfMemory)?;
+        let fs_base = base
+            .checked_add(fs_start_u32)
+            .ok_or(VmError::OutOfMemory)?;
+
+        loaded.memory.resize(total_size, 0);
 
         self.base = base;
         self.memory = loaded.memory;
@@ -48,7 +67,13 @@ impl Vm {
         self.heap_end = heap_end;
         self.heap_cursor = heap_start;
         self.heap_allocs.clear();
-        self.fs_base = base + fs_start as u32;
+        self.heap_free.clear();
+        self.fs_base = fs_base;
+        if self.fs_base != 0 {
+            let _ = self.write_u32(self.fs_base + 0x04, stack_top);
+            let _ = self.write_u32(self.fs_base + 0x08, stack_top.wrapping_sub(stack_size as u32));
+            let _ = self.write_u32(self.fs_base + 0x18, self.fs_base);
+        }
         self.gs_base = 0;
         self.imports_by_iat.clear();
         self.dynamic_imports.clear();
@@ -84,6 +109,9 @@ impl Vm {
         if is_null_page(addr, self.base) {
             return Ok(0);
         }
+        if self.oob_read_zero(addr, 1) {
+            return Ok(0);
+        }
         let offset = self.addr_to_offset(addr)?;
         let value = self
             .memory
@@ -100,6 +128,9 @@ impl Vm {
         }
         let offset = self.addr_to_offset(addr)?;
         if offset + 2 > self.memory.len() {
+            if self.oob_read_zero(addr, 2) {
+                return Ok(0);
+            }
             return Err(VmError::MemoryOutOfRange);
         }
         Ok(u16::from_le_bytes([
@@ -114,6 +145,9 @@ impl Vm {
         }
         let offset = self.addr_to_offset(addr)?;
         if offset + 4 > self.memory.len() {
+            if self.oob_read_zero(addr, 4) {
+                return Ok(0);
+            }
             return Err(VmError::MemoryOutOfRange);
         }
         let value = u32::from_le_bytes([
@@ -132,6 +166,9 @@ impl Vm {
         }
         let offset = self.addr_to_offset(addr)?;
         if offset + 8 > self.memory.len() {
+            if self.oob_read_zero(addr, 8) {
+                return Ok(0);
+            }
             return Err(VmError::MemoryOutOfRange);
         }
         Ok(u64::from_le_bytes([
@@ -259,80 +296,111 @@ impl Vm {
         Ok(offset)
     }
 
+    fn oob_read_zero(&self, addr: u32, len: usize) -> bool {
+        if std::env::var("PE_VM_OOB_READ_ZERO").is_err() {
+            return false;
+        }
+        if self.memory.is_empty() {
+            return false;
+        }
+        let end = self.base + self.memory.len() as u32;
+        let slack_end = end.saturating_add(0x1000);
+        let read_end = addr.saturating_add(len as u32);
+        read_end > end && read_end <= slack_end
+    }
+
     fn log_memory_error(&self, addr: u32) {
-        if std::env::var("PE_VM_TRACE").is_ok() {
-            eprintln!(
-                "[pe_vm] memory out of range: addr=0x{addr:08X} eip=0x{:08X} base=0x{:08X} size=0x{:08X}",
-                self.regs.eip,
-                self.base,
-                self.memory.len()
-            );
-            // Print instruction bytes at EIP
-            let mut inst_bytes = Vec::new();
-            for i in 0..16u32 {
-                if let Ok(b) = self.read_u8(self.regs.eip.wrapping_add(i)) {
-                    inst_bytes.push(format!("{b:02X}"));
-                }
-            }
-            eprintln!("[pe_vm] inst at eip: {}", inst_bytes.join(" "));
-            eprintln!(
-                "[pe_vm] regs: eax=0x{:08X} ecx=0x{:08X} edx=0x{:08X} ebx=0x{:08X} esp=0x{:08X} ebp=0x{:08X} esi=0x{:08X} edi=0x{:08X}",
-                self.regs.eax,
-                self.regs.ecx,
-                self.regs.edx,
-                self.regs.ebx,
-                self.regs.esp,
-                self.regs.ebp,
-                self.regs.esi,
-                self.regs.edi
-            );
-            // Print stack trace (return addresses)
-            eprintln!("[pe_vm] stack trace (potential return addrs):");
-            for i in 0..8u32 {
-                let stack_addr = self.regs.esp.wrapping_add(i * 4);
-                if let Ok(value) = self.read_u32(stack_addr) {
-                    if value >= self.base && value < self.base + self.memory.len() as u32 {
-                        eprintln!("[pe_vm]   esp+0x{:02X}: 0x{:08X}", i * 4, value);
-                    }
-                }
-            }
-            // Print ebp chain
-            let mut ebp = self.regs.ebp;
-            for _ in 0..4 {
-                if ebp == 0 || ebp < self.base {
-                    break;
-                }
-                if let Ok(ret_addr) = self.read_u32(ebp.wrapping_add(4)) {
-                    eprintln!(
-                        "[pe_vm]   [ebp+4]=0x{:08X} (from ebp=0x{:08X})",
-                        ret_addr, ebp
-                    );
-                }
-                if let Ok(next_ebp) = self.read_u32(ebp) {
-                    if next_ebp <= ebp || next_ebp >= self.base + self.memory.len() as u32 {
-                        break;
-                    }
-                    ebp = next_ebp;
-                } else {
-                    break;
-                }
-            }
-            if let Ok(value) = self.read_u32(self.regs.edi) {
-                eprintln!("[pe_vm] mem[edi]=0x{value:08X}");
-            }
-            if let Ok(value) = self.read_u32(self.regs.edi.wrapping_add(0x0C)) {
-                eprintln!("[pe_vm] mem[edi+0x0C]=0x{value:08X}");
-            }
-            if let Ok(value) = self.read_u32(self.regs.ebp.wrapping_add(0x08)) {
-                eprintln!("[pe_vm] mem[ebp+0x08]=0x{value:08X}");
-            }
-            if let Ok(value) = self.read_u32(self.regs.ebp.wrapping_add(0x0C)) {
-                eprintln!("[pe_vm] mem[ebp+0x0C]=0x{value:08X}");
-            }
-            if let Ok(value) = self.read_u32(self.regs.ebp.wrapping_add(0x10)) {
-                eprintln!("[pe_vm] mem[ebp+0x10]=0x{value:08X}");
+        let trace_all = std::env::var("PE_VM_TRACE").is_ok()
+            || std::env::var("PE_VM_TRACE_UNSUPPORTED").is_ok();
+        let trace_mem = std::env::var("PE_VM_TRACE_MEM").is_ok();
+        if !(trace_all || trace_mem) {
+            return;
+        }
+        if trace_mem
+            && !trace_all
+            && std::env::var("PE_VM_TRACE_MEM_ALL").is_err()
+        {
+            let upper = self.base + self.memory.len() as u32 + 0x10000;
+            if addr > upper {
+                return;
             }
         }
+        static IN_MEMORY_LOG: AtomicBool = AtomicBool::new(false);
+        if IN_MEMORY_LOG.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        eprintln!(
+            "[pe_vm] memory out of range: addr=0x{addr:08X} eip=0x{:08X} base=0x{:08X} size=0x{:08X}",
+            self.regs.eip,
+            self.base,
+            self.memory.len()
+        );
+        // Print instruction bytes at EIP
+        let mut inst_bytes = Vec::new();
+        for i in 0..16u32 {
+            if let Ok(b) = self.read_u8(self.regs.eip.wrapping_add(i)) {
+                inst_bytes.push(format!("{b:02X}"));
+            }
+        }
+        eprintln!("[pe_vm] inst at eip: {}", inst_bytes.join(" "));
+        eprintln!(
+            "[pe_vm] regs: eax=0x{:08X} ecx=0x{:08X} edx=0x{:08X} ebx=0x{:08X} esp=0x{:08X} ebp=0x{:08X} esi=0x{:08X} edi=0x{:08X}",
+            self.regs.eax,
+            self.regs.ecx,
+            self.regs.edx,
+            self.regs.ebx,
+            self.regs.esp,
+            self.regs.ebp,
+            self.regs.esi,
+            self.regs.edi
+        );
+        // Print stack trace (return addresses)
+        eprintln!("[pe_vm] stack trace (potential return addrs):");
+        for i in 0..8u32 {
+            let stack_addr = self.regs.esp.wrapping_add(i * 4);
+            if let Ok(value) = self.read_u32(stack_addr) {
+                if value >= self.base && value < self.base + self.memory.len() as u32 {
+                    eprintln!("[pe_vm]   esp+0x{:02X}: 0x{:08X}", i * 4, value);
+                }
+            }
+        }
+        // Print ebp chain
+        let mut ebp = self.regs.ebp;
+        for _ in 0..4 {
+            if ebp == 0 || ebp < self.base {
+                break;
+            }
+            if let Ok(ret_addr) = self.read_u32(ebp.wrapping_add(4)) {
+                eprintln!(
+                    "[pe_vm]   [ebp+4]=0x{:08X} (from ebp=0x{:08X})",
+                    ret_addr, ebp
+                );
+            }
+            if let Ok(next_ebp) = self.read_u32(ebp) {
+                if next_ebp <= ebp || next_ebp >= self.base + self.memory.len() as u32 {
+                    break;
+                }
+                ebp = next_ebp;
+            } else {
+                break;
+            }
+        }
+        if let Ok(value) = self.read_u32(self.regs.edi) {
+            eprintln!("[pe_vm] mem[edi]=0x{value:08X}");
+        }
+        if let Ok(value) = self.read_u32(self.regs.edi.wrapping_add(0x0C)) {
+            eprintln!("[pe_vm] mem[edi+0x0C]=0x{value:08X}");
+        }
+        if let Ok(value) = self.read_u32(self.regs.ebp.wrapping_add(0x08)) {
+            eprintln!("[pe_vm] mem[ebp+0x08]=0x{value:08X}");
+        }
+        if let Ok(value) = self.read_u32(self.regs.ebp.wrapping_add(0x0C)) {
+            eprintln!("[pe_vm] mem[ebp+0x0C]=0x{value:08X}");
+        }
+        if let Ok(value) = self.read_u32(self.regs.ebp.wrapping_add(0x10)) {
+            eprintln!("[pe_vm] mem[ebp+0x10]=0x{value:08X}");
+        }
+        IN_MEMORY_LOG.store(false, Ordering::SeqCst);
     }
 
     pub(crate) fn trace_read(&self, label: &str, addr: u32, len: usize, value: u32) {

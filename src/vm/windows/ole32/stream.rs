@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use crate::vm::{Vm, VmError};
-use crate::vm_args;
 
 use super::{E_INVALIDARG, E_NOTIMPL, S_OK};
 
@@ -37,6 +36,7 @@ struct HGlobalStream {
     pos: usize,
     ref_count: u32,
     delete_on_release: bool,
+    vtable: u32,
     hglobal: u32,
     capacity: usize,
 }
@@ -99,6 +99,7 @@ pub(super) fn create_stream_on_hglobal(vm: &mut Vm, stack_ptr: u32) -> u32 {
         pos: 0,
         ref_count: 1,
         delete_on_release: delete_on_release != 0,
+        vtable: vtable_ptr,
         hglobal,
         capacity,
     };
@@ -149,19 +150,32 @@ fn stream_add_ref(vm: &mut Vm, stack_ptr: u32) -> u32 {
 
 fn stream_release(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let this = stream_this(vm, stack_ptr);
-    let mut store = stream_store().lock().expect("stream store");
-    let Some(state) = store.get_mut(&this) else {
-        return 0;
-    };
-    if state.ref_count > 0 {
-        state.ref_count -= 1;
-    }
-    let remaining = state.ref_count;
-    if remaining == 0 {
-        if state.delete_on_release && state.hglobal != 0 {
-            let _ = vm.heap_free(state.hglobal);
+    let mut release_state = None;
+    let remaining = {
+        let mut store = stream_store().lock().expect("stream store");
+        let Some(state) = store.get_mut(&this) else {
+            return 0;
+        };
+        if state.ref_count > 0 {
+            state.ref_count -= 1;
         }
-        store.remove(&this);
+        let remaining = state.ref_count;
+        if remaining == 0 {
+            release_state = Some((state.delete_on_release, state.hglobal, state.vtable));
+            store.remove(&this);
+        }
+        remaining
+    };
+    if remaining == 0 {
+        if let Some((delete_on_release, hglobal, vtable)) = release_state {
+            if delete_on_release && hglobal != 0 {
+                let _ = vm.heap_free(hglobal);
+            }
+            if vtable != 0 {
+                let _ = vm.heap_free(vtable);
+            }
+        }
+        let _ = vm.heap_free(this);
     }
     remaining
 }
@@ -347,6 +361,7 @@ fn stream_clone(vm: &mut Vm, stack_ptr: u32) -> u32 {
         pos: state.pos,
         ref_count: 1,
         delete_on_release: state.delete_on_release,
+        vtable: vtable_ptr,
         hglobal: state.hglobal,
         capacity: state.capacity,
     };

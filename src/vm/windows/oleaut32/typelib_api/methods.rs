@@ -1,12 +1,13 @@
 use crate::vm::windows::guid::format_guid;
 use crate::vm::Vm;
-use crate::vm_args;
 
 use super::super::constants::{
     E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, IID_ITYPELIB, IID_IUNKNOWN, S_OK,
 };
 use super::super::guid::{guid_matches, read_guid_bytes};
 use super::super::typelib;
+use super::type_object_add_ref;
+use super::type_object_release;
 use super::object::build_typeinfo_object;
 
 pub(super) fn typelib_query_interface(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -16,6 +17,7 @@ pub(super) fn typelib_query_interface(vm: &mut Vm, stack_ptr: u32) -> u32 {
     }
     let ok = guid_matches(vm, iid_ptr, IID_IUNKNOWN) || guid_matches(vm, iid_ptr, IID_ITYPELIB);
     if ok {
+        let _ = type_object_add_ref(vm, this);
         let _ = vm.write_u32(out_ptr, this);
         return S_OK;
     }
@@ -23,12 +25,14 @@ pub(super) fn typelib_query_interface(vm: &mut Vm, stack_ptr: u32) -> u32 {
     E_NOINTERFACE
 }
 
-pub(super) fn typelib_add_ref(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    1
+pub(super) fn typelib_add_ref(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (this,) = vm_args!(vm, stack_ptr; u32);
+    type_object_add_ref(vm, this)
 }
 
-pub(super) fn typelib_release(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    1
+pub(super) fn typelib_release(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (this,) = vm_args!(vm, stack_ptr; u32);
+    type_object_release(vm, this)
 }
 
 pub(super) fn typelib_get_typeinfo_count(vm: &mut Vm, stack_ptr: u32) -> u32 {

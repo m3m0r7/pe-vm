@@ -1,7 +1,6 @@
 //! SafeArray helpers.
 
 use crate::vm::Vm;
-use crate::vm_args;
 
 use super::constants::{E_INVALIDARG, S_OK, VT_BSTR, VT_I1, VT_I4, VT_UI1, VT_UI4, VT_VARIANT};
 
@@ -80,6 +79,20 @@ pub(super) fn safe_array_unaccess_data(vm: &mut Vm, stack_ptr: u32) -> u32 {
     S_OK
 }
 
+// SafeArrayDestroy(psa)
+pub(super) fn safe_array_destroy(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (array_ptr,) = vm_args!(vm, stack_ptr; u32);
+    if array_ptr == 0 {
+        return E_INVALIDARG;
+    }
+    let data_ptr = vm.read_u32(array_ptr + 12).unwrap_or(0);
+    if data_ptr != 0 {
+        let _ = vm.heap_free(data_ptr);
+    }
+    let _ = vm.heap_free(array_ptr);
+    S_OK
+}
+
 fn element_size(vt: u16) -> usize {
     match vt {
         VT_I1 | VT_UI1 => 1,
@@ -94,7 +107,6 @@ fn element_size(vt: u16) -> usize {
 mod tests {
     use super::*;
     use crate::vm::{Architecture, VmConfig};
-    use crate::vm_set_args;
 
     fn create_test_vm() -> Vm {
         let mut vm = Vm::new(VmConfig::new().architecture(Architecture::X86)).expect("vm");

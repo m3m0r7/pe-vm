@@ -1,7 +1,6 @@
 //! UCRT onexit table stubs.
 
 use crate::vm::Vm;
-use crate::vm_args;
 
 pub fn register(vm: &mut Vm) {
     vm.register_import(

@@ -3,7 +3,6 @@
 pub const DLL_NAME: &str = "WTSAPI32.dll";
 
 use crate::vm::Vm;
-use crate::vm_args;
 
 /// Dummy server handle returned by WTSOpenServerA
 const DUMMY_WTS_SERVER_HANDLE: u32 = 0x10001;
@@ -11,8 +10,8 @@ const DUMMY_WTS_SERVER_HANDLE: u32 = 0x10001;
 /// WTSOpenServerA - Opens a handle to the specified Remote Desktop Session Host server.
 /// Parameters:
 ///   - pServerName: Pointer to a null-terminated string specifying the server name
-/// Returns: Server handle on success, NULL (0) on failure
-/// For local server (NULL name), returns a valid dummy handle.
+///     Returns: Server handle on success, NULL (0) on failure
+///     For local server (NULL name), returns a valid dummy handle.
 fn wts_open_server_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (server_name_ptr,) = vm_args!(vm, stack_ptr; u32);
 
@@ -28,7 +27,7 @@ fn wts_open_server_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
 /// WTSCloseServer - Closes an open handle to a Remote Desktop Session Host server.
 /// Parameters:
 ///   - hServer: Handle to the server
-/// Returns: void (we return 1 to indicate success, though Windows returns void)
+///     Returns: void (we return 1 to indicate success, though Windows returns void)
 fn wts_close_server(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (h_server,) = vm_args!(vm, stack_ptr; u32);
 
@@ -43,7 +42,7 @@ fn wts_close_server(vm: &mut Vm, stack_ptr: u32) -> u32 {
 /// WTSFreeMemory - Frees memory allocated by a Terminal Services function.
 /// Parameters:
 ///   - pMemory: Pointer to the memory to free
-/// Returns: void (we return 0)
+///     Returns: void (we return 0)
 fn wts_free_memory(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (p_memory,) = vm_args!(vm, stack_ptr; u32);
 
@@ -51,8 +50,10 @@ fn wts_free_memory(vm: &mut Vm, stack_ptr: u32) -> u32 {
         eprintln!("[pe_vm] WTSFreeMemory: pMemory=0x{p_memory:08X}");
     }
 
-    // In a real implementation, we would free the memory allocated by WTS functions
-    // Our VM doesn't track these allocations separately, so this is a no-op
+    if p_memory == 0 {
+        return 0;
+    }
+    let _ = vm.heap_free(p_memory);
     0
 }
 
@@ -99,7 +100,7 @@ const WTS_SESSION_INFO_SIZE: usize = 12;
 ///   - Version: Version of the enumeration, must be 1
 ///   - ppSessionInfo: Receives pointer to array of WTS_SESSION_INFO structures
 ///   - pCount: Receives number of WTS_SESSION_INFO structures returned
-/// Returns: TRUE on success, FALSE on failure
+///     Returns: TRUE on success, FALSE on failure
 fn wts_enumerate_sessions_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (h_server, reserved, version, sessions_ptr, count_ptr) =
         vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
@@ -115,7 +116,7 @@ fn wts_enumerate_sessions_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     // Allocate and return a single console session to simulate a valid terminal environment
     if sessions_ptr != 0 {
         // Allocate WTS_SESSION_INFOA structure
-        let session_info = match vm.alloc_bytes(&vec![0u8; WTS_SESSION_INFO_SIZE], 4) {
+        let session_info = match vm.alloc_bytes(&[0u8; WTS_SESSION_INFO_SIZE], 4) {
             Ok(ptr) => ptr,
             Err(_) => {
                 if count_ptr != 0 {

@@ -184,15 +184,17 @@ impl Registry {
         let node = self
             .get_key_node(key.hive, &key.path)
             .ok_or_else(|| RegistryError::InvalidKey("missing registry key".to_string()))?;
-        let mut stats = RegistryStats::default();
-        stats.subkey_count = node.children.len() as u32;
-        stats.value_count = node.values.len() as u32;
-        stats.max_subkey_len = node
-            .children
-            .keys()
-            .map(|name| name.len())
-            .max()
-            .unwrap_or(0) as u32;
+        let mut stats = RegistryStats {
+            subkey_count: node.children.len() as u32,
+            value_count: node.values.len() as u32,
+            max_subkey_len: node
+                .children
+                .keys()
+                .map(|name| name.len())
+                .max()
+                .unwrap_or(0) as u32,
+            ..Default::default()
+        };
         let mut max_value_len = 0usize;
         let mut max_value_name_len = 0usize;
         for (name, value) in &node.values {
@@ -255,7 +257,7 @@ fn registry_value_len(value: &RegistryValue, wide: bool) -> usize {
             if wide {
                 (text.encode_utf16().count() + 1) * 2
             } else {
-                text.as_bytes().len() + 1
+                text.len() + 1
             }
         }
         RegistryValue::Dword(_) => 4,
@@ -265,7 +267,7 @@ fn registry_value_len(value: &RegistryValue, wide: bool) -> usize {
                 if wide {
                     len += (value.encode_utf16().count() + 1) * 2;
                 } else {
-                    len += value.as_bytes().len() + 1;
+                    len += value.len() + 1;
                 }
             }
             if wide {

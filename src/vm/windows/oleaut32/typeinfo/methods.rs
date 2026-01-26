@@ -1,10 +1,10 @@
 //! ITypeInfo method stubs except Invoke.
 
 use crate::vm::Vm;
-use crate::vm_args;
 
 use crate::vm::windows::guid::format_guid;
 use crate::vm::windows::oleaut32::typelib;
+use crate::vm::windows::oleaut32::typelib_api::{type_object_add_ref, type_object_release};
 
 use super::super::constants::{
     E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, IID_ITYPEINFO, IID_ITYPEINFO2, IID_IUNKNOWN, S_OK,
@@ -27,6 +27,7 @@ pub(super) fn typeinfo_query_interface(vm: &mut Vm, stack_ptr: u32) -> u32 {
         || guid_matches(vm, iid_ptr, IID_ITYPEINFO)
         || guid_matches(vm, iid_ptr, IID_ITYPEINFO2);
     if ok {
+        let _ = type_object_add_ref(vm, this);
         let _ = vm.write_u32(out_ptr, this);
         return S_OK;
     }
@@ -35,11 +36,17 @@ pub(super) fn typeinfo_query_interface(vm: &mut Vm, stack_ptr: u32) -> u32 {
 }
 
 pub(super) fn typeinfo_add_ref(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    1
+    let Some((this, _)) = resolve_typeinfo_this(_vm, _stack_ptr) else {
+        return 0;
+    };
+    type_object_add_ref(_vm, this)
 }
 
 pub(super) fn typeinfo_release(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    1
+    let Some((this, _)) = resolve_typeinfo_this(_vm, _stack_ptr) else {
+        return 0;
+    };
+    type_object_release(_vm, this)
 }
 
 pub(super) fn typeinfo_get_type_attr(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -86,7 +93,20 @@ pub(super) fn typeinfo_get_type_attr(vm: &mut Vm, stack_ptr: u32) -> u32 {
     S_OK
 }
 
-pub(super) fn typeinfo_release_type_attr(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+pub(super) fn typeinfo_release_type_attr(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let Some((_this, thiscall)) = resolve_typeinfo_this(vm, stack_ptr) else {
+        return E_NOTIMPL;
+    };
+    let attr_ptr = if thiscall {
+        let (attr_ptr,) = vm_args!(vm, stack_ptr; u32);
+        attr_ptr
+    } else {
+        let (_, attr_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+        attr_ptr
+    };
+    if attr_ptr != 0 {
+        let _ = vm.heap_free(attr_ptr);
+    }
     S_OK
 }
 
@@ -150,7 +170,24 @@ pub(super) fn typeinfo_get_func_desc(vm: &mut Vm, stack_ptr: u32) -> u32 {
     S_OK
 }
 
-pub(super) fn typeinfo_release_func_desc(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+pub(super) fn typeinfo_release_func_desc(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let Some((_this, thiscall)) = resolve_typeinfo_this(vm, stack_ptr) else {
+        return E_NOTIMPL;
+    };
+    let func_ptr = if thiscall {
+        let (func_ptr,) = vm_args!(vm, stack_ptr; u32);
+        func_ptr
+    } else {
+        let (_, func_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+        func_ptr
+    };
+    if func_ptr != 0 {
+        let params_ptr = vm.read_u32(func_ptr.wrapping_add(8)).unwrap_or(0);
+        if params_ptr != 0 {
+            let _ = vm.heap_free(params_ptr);
+        }
+        let _ = vm.heap_free(func_ptr);
+    }
     S_OK
 }
 

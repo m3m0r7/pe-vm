@@ -1,7 +1,6 @@
 //! Standard I/O support for MSVCR100.dll (minimal subset used by the VM).
 
 use crate::vm::Vm;
-use crate::{read_str_arg, read_wide_or_utf16le_str, vm_args};
 
 const DLL: &str = "MSVCR100.dll";
 const FILE_STRUCT_SIZE: usize = 12;
@@ -91,6 +90,15 @@ fn alloc_file(vm: &mut Vm, handle: u32) -> u32 {
     file_ptr
 }
 
+fn init_file_struct(vm: &mut Vm, file_ptr: u32, handle: u32) {
+    if file_ptr == 0 {
+        return;
+    }
+    let _ = vm.write_u32(file_ptr, handle);
+    let _ = vm.write_u32(file_ptr.wrapping_add(4), 0);
+    let _ = vm.write_u32(file_ptr.wrapping_add(8), 0xFFFF_FFFF);
+}
+
 fn read_bytes(vm: &Vm, ptr: u32, len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
@@ -150,181 +158,543 @@ fn read_c_string(vm: &Vm, ptr: u32) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn format_signed(value: i64, width: usize, zero_pad: bool) -> String {
-    if width == 0 {
-        format!("{value}")
-    } else if zero_pad {
-        format!("{value:0width$}")
-    } else {
-        format!("{value:width$}")
+#[derive(Clone, Copy, Default)]
+struct FormatFlags {
+    left: bool,
+    plus: bool,
+    space: bool,
+    alt: bool,
+    zero: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LengthMod {
+    Default,
+    Char,
+    Short,
+    Long,
+    LongLong,
+    Int32,
+    Int64,
+    Size,
+    Ptrdiff,
+    Wide,
+    LongDouble,
+}
+
+struct FormatSpec {
+    flags: FormatFlags,
+    width: Option<usize>,
+    width_from_arg: bool,
+    precision: Option<usize>,
+    precision_from_arg: bool,
+    length: LengthMod,
+    spec: u8,
+}
+
+fn parse_length(bytes: &[u8], idx: &mut usize) -> LengthMod {
+    if *idx >= bytes.len() {
+        return LengthMod::Default;
+    }
+    match bytes[*idx] {
+        b'h' => {
+            *idx += 1;
+            if *idx < bytes.len() && bytes[*idx] == b'h' {
+                *idx += 1;
+                LengthMod::Char
+            } else {
+                LengthMod::Short
+            }
+        }
+        b'l' => {
+            *idx += 1;
+            if *idx < bytes.len() && bytes[*idx] == b'l' {
+                *idx += 1;
+                LengthMod::LongLong
+            } else {
+                LengthMod::Long
+            }
+        }
+        b'I' => {
+            *idx += 1;
+            if *idx + 1 < bytes.len() && bytes[*idx] == b'6' && bytes[*idx + 1] == b'4' {
+                *idx += 2;
+                LengthMod::Int64
+            } else if *idx + 1 < bytes.len()
+                && bytes[*idx] == b'3'
+                && bytes[*idx + 1] == b'2'
+            {
+                *idx += 2;
+                LengthMod::Int32
+            } else {
+                LengthMod::Size
+            }
+        }
+        b'z' => {
+            *idx += 1;
+            LengthMod::Size
+        }
+        b't' => {
+            *idx += 1;
+            LengthMod::Ptrdiff
+        }
+        b'j' => {
+            *idx += 1;
+            LengthMod::Int64
+        }
+        b'w' => {
+            *idx += 1;
+            LengthMod::Wide
+        }
+        b'L' => {
+            *idx += 1;
+            LengthMod::LongDouble
+        }
+        _ => LengthMod::Default,
     }
 }
 
-fn format_unsigned(value: u64, width: usize, zero_pad: bool) -> String {
-    if width == 0 {
-        format!("{value}")
-    } else if zero_pad {
-        format!("{value:0width$}")
-    } else {
-        format!("{value:width$}")
+fn parse_format_spec(bytes: &[u8], idx: &mut usize) -> Option<FormatSpec> {
+    if *idx >= bytes.len() {
+        return None;
     }
+    let mut flags = FormatFlags::default();
+    while *idx < bytes.len() {
+        match bytes[*idx] {
+            b'-' => flags.left = true,
+            b'+' => flags.plus = true,
+            b' ' => flags.space = true,
+            b'#' => flags.alt = true,
+            b'0' => flags.zero = true,
+            _ => break,
+        }
+        *idx += 1;
+    }
+    let mut width = None;
+    let mut width_from_arg = false;
+    if *idx < bytes.len() && bytes[*idx] == b'*' {
+        width_from_arg = true;
+        *idx += 1;
+    } else {
+        let mut value = 0usize;
+        let mut has = false;
+        while *idx < bytes.len() && bytes[*idx].is_ascii_digit() {
+            has = true;
+            value = value
+                .saturating_mul(10)
+                .saturating_add((bytes[*idx] - b'0') as usize);
+            *idx += 1;
+        }
+        if has {
+            width = Some(value);
+        }
+    }
+    let mut precision = None;
+    let mut precision_from_arg = false;
+    if *idx < bytes.len() && bytes[*idx] == b'.' {
+        *idx += 1;
+        if *idx < bytes.len() && bytes[*idx] == b'*' {
+            precision_from_arg = true;
+            *idx += 1;
+        } else {
+            let mut value = 0usize;
+            let mut has = false;
+            while *idx < bytes.len() && bytes[*idx].is_ascii_digit() {
+                has = true;
+                value = value
+                    .saturating_mul(10)
+                    .saturating_add((bytes[*idx] - b'0') as usize);
+                *idx += 1;
+            }
+            precision = Some(if has { value } else { 0 });
+        }
+    }
+    let length = parse_length(bytes, idx);
+    if *idx >= bytes.len() {
+        return None;
+    }
+    let spec = bytes[*idx];
+    *idx += 1;
+    Some(FormatSpec {
+        flags,
+        width,
+        width_from_arg,
+        precision,
+        precision_from_arg,
+        length,
+        spec,
+    })
 }
 
-fn format_hex(value: u64, width: usize, zero_pad: bool, upper: bool) -> String {
-    let text = if width == 0 {
-        if upper {
-            format!("{value:X}")
-        } else {
-            format!("{value:x}")
-        }
-    } else if zero_pad {
-        if upper {
-            format!("{value:0width$X}")
-        } else {
-            format!("{value:0width$x}")
-        }
-    } else if upper {
-        format!("{value:width$X}")
-    } else {
-        format!("{value:width$x}")
+fn read_arg_u32(vm: &Vm, arg_ptr: &mut u32, arg_index: &mut usize) -> u32 {
+    let value = vm.read_u32(*arg_ptr).unwrap_or(0);
+    *arg_ptr = arg_ptr.wrapping_add(4);
+    *arg_index = arg_index.wrapping_add(1);
+    value
+}
+
+fn read_arg_i32(vm: &Vm, arg_ptr: &mut u32, arg_index: &mut usize) -> i32 {
+    read_arg_u32(vm, arg_ptr, arg_index) as i32
+}
+
+fn read_arg_u64(vm: &Vm, arg_ptr: &mut u32, arg_index: &mut usize) -> u64 {
+    let value = vm.read_u64(*arg_ptr).unwrap_or(0);
+    *arg_ptr = arg_ptr.wrapping_add(8);
+    *arg_index = arg_index.wrapping_add(1);
+    value
+}
+
+fn apply_string_precision(text: String, precision: Option<usize>) -> String {
+    let Some(max) = precision else {
+        return text;
     };
+    text.chars().take(max).collect()
+}
+
+fn pad_right(mut text: String, width: usize) -> String {
+    let len = text.len();
+    if width > len {
+        text.extend(std::iter::repeat_n(' ', width - len));
+    }
     text
 }
 
-fn format_from_args(vm: &Vm, fmt_ptr: u32, mut arg_ptr: u32, allow_wide: bool) -> String {
+fn zero_pad_prefix_len(text: &str) -> usize {
+    if text.starts_with('-') || text.starts_with('+') || text.starts_with(' ') {
+        return 1;
+    }
+    if text.starts_with("0x") || text.starts_with("0X") {
+        return 2;
+    }
+    0
+}
+
+fn pad_left(text: String, width: usize, pad: char) -> String {
+    let len = text.len();
+    if width <= len {
+        return text;
+    }
+    let pad_count = width - len;
+    if pad == '0' {
+        let prefix_len = zero_pad_prefix_len(&text);
+        if prefix_len > 0 {
+            let (prefix, rest) = text.split_at(prefix_len);
+            let mut out = String::new();
+            out.push_str(prefix);
+            out.extend(std::iter::repeat_n('0', pad_count));
+            out.push_str(rest);
+            return out;
+        }
+    }
+    let mut out = String::new();
+    out.extend(std::iter::repeat_n(pad, pad_count));
+    out.push_str(&text);
+    out
+}
+
+fn apply_width(text: String, width: usize, left: bool, pad: char) -> String {
+    if left {
+        pad_right(text, width)
+    } else {
+        pad_left(text, width, pad)
+    }
+}
+
+fn format_signed_value(value: i64, precision: Option<usize>, flags: FormatFlags) -> String {
+    let (sign, abs) = if value < 0 {
+        ('-', value.wrapping_neg() as u64)
+    } else if flags.plus {
+        ('+', value as u64)
+    } else if flags.space {
+        (' ', value as u64)
+    } else {
+        ('\0', value as u64)
+    };
+    let mut digits = abs.to_string();
+    if let Some(prec) = precision {
+        if prec == 0 && abs == 0 {
+            digits.clear();
+        } else if digits.len() < prec {
+            digits = format!("{}{digits}", "0".repeat(prec - digits.len()));
+        }
+    }
+    if sign == '\0' {
+        digits
+    } else {
+        let mut out = String::new();
+        out.push(sign);
+        out.push_str(&digits);
+        out
+    }
+}
+
+fn format_unsigned_value(
+    value: u64,
+    base: u32,
+    upper: bool,
+    precision: Option<usize>,
+    flags: FormatFlags,
+) -> String {
+    let mut digits = match base {
+        8 => format!("{value:o}"),
+        16 => {
+            if upper {
+                format!("{value:X}")
+            } else {
+                format!("{value:x}")
+            }
+        }
+        _ => value.to_string(),
+    };
+    if let Some(prec) = precision {
+        if prec == 0 && value == 0 {
+            digits.clear();
+        } else if digits.len() < prec {
+            digits = format!("{}{digits}", "0".repeat(prec - digits.len()));
+        }
+    }
+    if flags.alt {
+        if base == 8 {
+            if !digits.starts_with('0') {
+                digits = format!("0{digits}");
+            }
+        } else if base == 16 && value != 0 {
+            let prefix = if upper { "0X" } else { "0x" };
+            digits = format!("{prefix}{digits}");
+        }
+    }
+    digits
+}
+
+pub(super) fn format_from_args(
+    vm: &mut Vm,
+    fmt_ptr: u32,
+    mut arg_ptr: u32,
+    allow_wide: bool,
+) -> String {
     let fmt = read_c_string(vm, fmt_ptr);
     let trace_fmt = std::env::var("PE_VM_TRACE_PRINTF")
         .map(|v| v != "0")
         .unwrap_or(false);
     let mut arg_index = 0usize;
     let mut out = String::new();
-    let mut iter = fmt.as_bytes().iter().peekable();
-    while let Some(&ch) = iter.next() {
+    let bytes = fmt.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i];
         if ch != b'%' {
             out.push(ch as char);
+            i += 1;
             continue;
         }
-        if let Some(&b'%') = iter.peek() {
-            iter.next();
+        if i + 1 < bytes.len() && bytes[i + 1] == b'%' {
             out.push('%');
+            i += 2;
             continue;
         }
+        i += 1;
+        let mut idx = i;
+        let Some(mut spec) = parse_format_spec(bytes, &mut idx) else {
+            break;
+        };
+        i = idx;
 
-        let mut zero_pad = false;
-        let mut width = 0usize;
-        if let Some(&b'0') = iter.peek() {
-            zero_pad = true;
-            iter.next();
-        }
-        while let Some(&digit) = iter.peek() {
-            if digit.is_ascii_digit() {
-                width = width * 10 + (digit - b'0') as usize;
-                iter.next();
+        if spec.width_from_arg {
+            let width_value = read_arg_i32(vm, &mut arg_ptr, &mut arg_index);
+            if width_value < 0 {
+                spec.flags.left = true;
+                spec.width = Some((-(width_value as i64)) as usize);
             } else {
-                break;
+                spec.width = Some(width_value as usize);
             }
         }
-        let mut long_mod = false;
-        let mut long_long = false;
-        if let Some(&b'l') = iter.peek() {
-            iter.next();
-            long_mod = true;
-            if let Some(&b'l') = iter.peek() {
-                iter.next();
-                long_long = true;
+        if spec.precision_from_arg {
+            let precision_value = read_arg_i32(vm, &mut arg_ptr, &mut arg_index);
+            if precision_value >= 0 {
+                spec.precision = Some(precision_value as usize);
+            } else {
+                spec.precision = None;
             }
         }
 
-        let spec = iter.next().copied().unwrap_or(0);
-        match spec {
-            b's' => {
-                let ptr = vm.read_u32(arg_ptr).unwrap_or(0);
-                arg_ptr = arg_ptr.wrapping_add(4);
-                let text = if long_mod && allow_wide {
+        let width = spec.width.unwrap_or(0);
+        let precision = spec.precision;
+        let zero_pad = spec.flags.zero && !spec.flags.left && precision.is_none();
+        let is_wide_string = allow_wide
+            && (spec.spec == b'S'
+                || ((spec.spec == b's')
+                    && matches!(spec.length, LengthMod::Long | LengthMod::Wide)));
+        let is_wide_char = allow_wide
+            && (spec.spec == b'C'
+                || ((spec.spec == b'c')
+                    && matches!(spec.length, LengthMod::Long | LengthMod::Wide)));
+        let length_is_64 = matches!(
+            spec.length,
+            LengthMod::LongLong | LengthMod::Int64 | LengthMod::LongDouble
+        );
+
+        match spec.spec {
+            b's' | b'S' => {
+                let ptr = read_arg_u32(vm, &mut arg_ptr, &mut arg_index);
+                let mut text = if is_wide_string {
                     read_wide_or_utf16le_str!(vm, ptr)
                 } else {
                     read_c_string(vm, ptr)
                 };
+                let log_index = arg_index.saturating_sub(1);
                 if trace_fmt {
                     eprintln!(
-                        "[pe_vm] msvcr100 printf fmt={fmt} idx={arg_index} %%s ptr=0x{ptr:08X} text={text:?}"
+                        "[pe_vm] msvcr100 printf fmt={fmt} idx={log_index} %{ch} ptr=0x{ptr:08X} text={text:?}",
+                        ch = spec.spec as char
                     );
                 }
+                text = apply_string_precision(text, precision);
+                text = apply_width(text, width, spec.flags.left, ' ');
                 out.push_str(&text);
             }
-            b'S' => {
-                let ptr = vm.read_u32(arg_ptr).unwrap_or(0);
-                arg_ptr = arg_ptr.wrapping_add(4);
-                let text = if allow_wide {
-                    read_wide_or_utf16le_str!(vm, ptr)
+            b'c' | b'C' => {
+                let value = read_arg_u32(vm, &mut arg_ptr, &mut arg_index);
+                let ch = if is_wide_char {
+                    std::char::from_u32((value as u16) as u32).unwrap_or('?')
                 } else {
-                    read_c_string(vm, ptr)
+                    std::char::from_u32((value as u8) as u32).unwrap_or('?')
                 };
-                if trace_fmt {
-                    eprintln!(
-                        "[pe_vm] msvcr100 printf fmt={fmt} idx={arg_index} %%S ptr=0x{ptr:08X} text={text:?}"
-                    );
-                }
+                let mut text = ch.to_string();
+                text = apply_width(text, width, spec.flags.left, ' ');
                 out.push_str(&text);
-            }
-            b'c' => {
-                let value = vm.read_u32(arg_ptr).unwrap_or(0) as u8;
-                arg_ptr = arg_ptr.wrapping_add(4);
-                out.push(value as char);
             }
             b'd' | b'i' => {
-                let value = if long_long {
-                    vm.read_u64(arg_ptr).unwrap_or(0) as i64
+                let value = if length_is_64 {
+                    read_arg_u64(vm, &mut arg_ptr, &mut arg_index) as i64
                 } else {
-                    vm.read_u32(arg_ptr).unwrap_or(0) as i32 as i64
+                    let raw = read_arg_u32(vm, &mut arg_ptr, &mut arg_index);
+                    match spec.length {
+                        LengthMod::Char => (raw as i8) as i64,
+                        LengthMod::Short => (raw as i16) as i64,
+                        _ => (raw as i32) as i64,
+                    }
                 };
-                arg_ptr = arg_ptr.wrapping_add(if long_long { 8 } else { 4 });
+                let log_index = arg_index.saturating_sub(1);
                 if trace_fmt {
                     eprintln!(
-                        "[pe_vm] msvcr100 printf fmt={fmt} idx={arg_index} %{ch} value={value}",
-                        ch = spec as char
+                        "[pe_vm] msvcr100 printf fmt={fmt} idx={log_index} %{ch} value={value}",
+                        ch = spec.spec as char
                     );
                 }
-                out.push_str(&format_signed(value, width, zero_pad));
+                let mut text = format_signed_value(value, precision, spec.flags);
+                let pad = if zero_pad { '0' } else { ' ' };
+                text = apply_width(text, width, spec.flags.left, pad);
+                out.push_str(&text);
             }
-            b'u' => {
-                let value = if long_long {
-                    vm.read_u64(arg_ptr).unwrap_or(0)
+            b'u' | b'o' | b'x' | b'X' => {
+                let value = if length_is_64 {
+                    read_arg_u64(vm, &mut arg_ptr, &mut arg_index)
                 } else {
-                    vm.read_u32(arg_ptr).unwrap_or(0) as u64
+                    let raw = read_arg_u32(vm, &mut arg_ptr, &mut arg_index);
+                    match spec.length {
+                        LengthMod::Char => raw as u8 as u64,
+                        LengthMod::Short => raw as u16 as u64,
+                        _ => raw as u64,
+                    }
                 };
-                arg_ptr = arg_ptr.wrapping_add(if long_long { 8 } else { 4 });
+                let base = match spec.spec {
+                    b'o' => 8,
+                    b'x' | b'X' => 16,
+                    _ => 10,
+                };
+                let upper = spec.spec == b'X';
+                let log_index = arg_index.saturating_sub(1);
                 if trace_fmt {
                     eprintln!(
-                        "[pe_vm] msvcr100 printf fmt={fmt} idx={arg_index} %{ch} value={value}",
-                        ch = spec as char
+                        "[pe_vm] msvcr100 printf fmt={fmt} idx={log_index} %{ch} value={value}",
+                        ch = spec.spec as char
                     );
                 }
-                out.push_str(&format_unsigned(value, width, zero_pad));
+                let mut text = format_unsigned_value(value, base, upper, precision, spec.flags);
+                let pad = if zero_pad { '0' } else { ' ' };
+                text = apply_width(text, width, spec.flags.left, pad);
+                out.push_str(&text);
             }
-            b'x' | b'X' => {
-                let value = if long_long {
-                    vm.read_u64(arg_ptr).unwrap_or(0)
-                } else {
-                    vm.read_u32(arg_ptr).unwrap_or(0) as u64
+            b'p' => {
+                let value = read_arg_u32(vm, &mut arg_ptr, &mut arg_index);
+                let mut text = format!("0x{value:08X}");
+                let pad = if zero_pad { '0' } else { ' ' };
+                text = apply_width(text, width, spec.flags.left, pad);
+                out.push_str(&text);
+            }
+            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
+                let bits = read_arg_u64(vm, &mut arg_ptr, &mut arg_index);
+                let value = f64::from_bits(bits);
+                let prec = precision.unwrap_or(6);
+                let mut text = match spec.spec {
+                    b'e' => format!("{value:.prec$e}"),
+                    b'E' => format!("{value:.prec$E}"),
+                    b'f' | b'F' => format!("{value:.prec$}"),
+                    b'g' | b'G' => {
+                        let mut t = format!("{value:.prec$}");
+                        if spec.spec == b'G' {
+                            t = t.to_uppercase();
+                        }
+                        t
+                    }
+                    b'a' | b'A' => {
+                        let mut t = format!("{value}");
+                        if spec.spec == b'A' {
+                            t = t.to_uppercase();
+                        }
+                        t
+                    }
+                    _ => format!("{value}"),
                 };
-                arg_ptr = arg_ptr.wrapping_add(if long_long { 8 } else { 4 });
-                if trace_fmt {
-                    eprintln!(
-                        "[pe_vm] msvcr100 printf fmt={fmt} idx={arg_index} %{ch} value={value}",
-                        ch = spec as char
-                    );
+                if value.is_sign_positive() {
+                    if spec.flags.plus {
+                        text = format!("+{text}");
+                    } else if spec.flags.space {
+                        text = format!(" {text}");
+                    }
                 }
-                out.push_str(&format_hex(value, width, zero_pad, spec == b'X'));
+                let pad = if zero_pad { '0' } else { ' ' };
+                text = apply_width(text, width, spec.flags.left, pad);
+                out.push_str(&text);
             }
-            _ => {}
+            b'n' => {
+                let ptr = read_arg_u32(vm, &mut arg_ptr, &mut arg_index);
+                let count = out.len() as u64;
+                match spec.length {
+                    LengthMod::Char => {
+                        let _ = vm.write_u8(ptr, count as u8);
+                    }
+                    LengthMod::Short => {
+                        let _ = vm.write_u16(ptr, count as u16);
+                    }
+                    LengthMod::LongLong | LengthMod::Int64 => {
+                        let _ = vm.write_u64(ptr, count);
+                    }
+                    _ => {
+                        let _ = vm.write_u32(ptr, count as u32);
+                    }
+                }
+            }
+            b'%' => {
+                out.push('%');
+            }
+            _ => {
+                if spec.spec.is_ascii_alphabetic() {
+                    if length_is_64 {
+                        let _ = read_arg_u64(vm, &mut arg_ptr, &mut arg_index);
+                    } else {
+                        let _ = read_arg_u32(vm, &mut arg_ptr, &mut arg_index);
+                    }
+                }
+                out.push('%');
+                out.push(spec.spec as char);
+            }
         }
-        arg_index += 1;
     }
     out
 }
 
-fn format_len_from_args(vm: &Vm, fmt_ptr: u32, args_ptr: u32, allow_wide: bool) -> usize {
+fn format_len_from_args(vm: &mut Vm, fmt_ptr: u32, args_ptr: u32, allow_wide: bool) -> usize {
     format_from_args(vm, fmt_ptr, args_ptr, allow_wide).len()
 }
 
@@ -806,7 +1176,7 @@ fn fseeki64_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
     };
     set_flags(vm, file_ptr, FLAG_UNGET, false);
     set_flags(vm, file_ptr, FLAG_EOF, false);
-    if vm.file_seek(handle, offset as i64, origin).is_some() {
+    if vm.file_seek(handle, offset, origin).is_some() {
         0
     } else {
         set_flags(vm, file_ptr, FLAG_ERROR, true);
@@ -1137,7 +1507,31 @@ define_stub_fn!(DLL, cwscanf_l_impl, 0);
 define_stub_fn!(DLL, cwscanf_s_l_impl, 0);
 
 // IOB functions
-define_stub_fn!(DLL, iob_func, 0);
+fn iob_func(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let base = vm.default_temp_dir();
+    let stdin_path = format!("{base}\\pe_vm_stdin");
+    let stdout_path = format!("{base}\\pe_vm_stdout");
+    let stderr_path = format!("{base}\\pe_vm_stderr");
+    let stdin_handle = vm.file_open(&stdin_path, true, false, true, false).ok();
+    let stdout_handle = vm.file_open(&stdout_path, false, true, true, false).ok();
+    let stderr_handle = vm.file_open(&stderr_path, false, true, true, false).ok();
+    let base_ptr = vm.heap_alloc(FILE_STRUCT_SIZE * 3);
+    if base_ptr == 0 {
+        return 0;
+    }
+    init_file_struct(vm, base_ptr, stdin_handle.unwrap_or(0));
+    init_file_struct(
+        vm,
+        base_ptr.wrapping_add(FILE_STRUCT_SIZE as u32),
+        stdout_handle.unwrap_or(0),
+    );
+    init_file_struct(
+        vm,
+        base_ptr.wrapping_add((FILE_STRUCT_SIZE * 2) as u32),
+        stderr_handle.unwrap_or(0),
+    );
+    base_ptr
+}
 define_stub_fn!(DLL, lock_file, 0);
 define_stub_fn!(DLL, unlock_file, 0);
 define_stub_fn!(DLL, fileno, 0);
