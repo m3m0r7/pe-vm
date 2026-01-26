@@ -40,9 +40,12 @@ impl Pe {
     }
 
     pub fn default_path_mapping() -> crate::vm::PathMapping {
-        let mut paths = crate::settings::default_path_mapping();
+        let mut paths = crate::vm::PathMapping::new();
         if let Some(settings) = crate::settings::load_default_settings() {
             crate::settings::apply_settings_paths(&mut paths, &settings);
+        }
+        if paths.is_empty() {
+            paths = crate::settings::default_path_mapping();
         }
         paths
     }

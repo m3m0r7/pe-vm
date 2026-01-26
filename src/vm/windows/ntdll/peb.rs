@@ -1,6 +1,5 @@
 //! NTDLL PEB-related stubs.
 
-use crate::define_stub_fn;
 use crate::vm::windows::ntdll::DLL_NAME;
 use crate::vm::Vm;
 

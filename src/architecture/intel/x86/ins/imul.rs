@@ -18,7 +18,7 @@ pub(crate) fn imul_rm32_imm8(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Re
         0
     };
     let overflow = high != sign_ext;
-    vm.set_flags(vm.zf(), vm.sf(), overflow, overflow);
+    vm.set_flags(vm.zf(), vm.sf(), overflow, overflow, vm.pf());
     vm.set_eip(cursor + 1 + modrm.len as u32 + 1);
     Ok(())
 }
@@ -37,7 +37,7 @@ pub(crate) fn imul_rm32_imm32(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> R
         0
     };
     let overflow = high != sign_ext;
-    vm.set_flags(vm.zf(), vm.sf(), overflow, overflow);
+    vm.set_flags(vm.zf(), vm.sf(), overflow, overflow, vm.pf());
     vm.set_eip(cursor + 1 + modrm.len as u32 + 4);
     Ok(())
 }
@@ -56,7 +56,7 @@ pub(crate) fn imul_r32_rm32(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Res
         0
     };
     let overflow = high != sign_ext;
-    vm.set_flags(vm.zf(), vm.sf(), overflow, overflow);
+    vm.set_flags(vm.zf(), vm.sf(), overflow, overflow, vm.pf());
     vm.set_eip(cursor + 2 + modrm.len as u32);
     Ok(())
 }

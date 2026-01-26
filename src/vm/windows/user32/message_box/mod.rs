@@ -2,7 +2,31 @@
 
 use crate::vm::windows::user32::DLL_NAME;
 use crate::vm::{MessageBoxMode, Vm};
-use crate::vm_args;
+
+const MB_OK: u32 = 0x0000;
+const MB_OKCANCEL: u32 = 0x0001;
+const MB_ABORTRETRYIGNORE: u32 = 0x0002;
+const MB_YESNOCANCEL: u32 = 0x0003;
+const MB_YESNO: u32 = 0x0004;
+const MB_RETRYCANCEL: u32 = 0x0005;
+const MB_CANCELTRYCONTINUE: u32 = 0x0006;
+const MB_TYPE_MASK: u32 = 0x000F;
+
+const MB_DEFBUTTON1: u32 = 0x0000;
+const MB_DEFBUTTON2: u32 = 0x0100;
+const MB_DEFBUTTON3: u32 = 0x0200;
+const MB_DEFBUTTON4: u32 = 0x0300;
+const MB_DEFBUTTON_MASK: u32 = 0x0300;
+
+const IDOK: u32 = 1;
+const IDCANCEL: u32 = 2;
+const IDABORT: u32 = 3;
+const IDRETRY: u32 = 4;
+const IDIGNORE: u32 = 5;
+const IDYES: u32 = 6;
+const IDNO: u32 = 7;
+const IDTRYAGAIN: u32 = 10;
+const IDCONTINUE: u32 = 11;
 
 mod sdl;
 
@@ -25,17 +49,9 @@ pub fn register(vm: &mut Vm) {
 
 pub(crate) fn message_box_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     // Read Win32 MessageBoxA arguments from the guest stack.
-    let (_hwnd, text_ptr, caption_ptr, _utype) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
-    let text = if text_ptr != 0 {
-        vm.read_c_string(text_ptr).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let caption = if caption_ptr != 0 {
-        vm.read_c_string(caption_ptr).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let (_hwnd, text_ptr, caption_ptr, utype) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    let text = read_wide_or_utf16le_str!(vm, text_ptr);
+    let caption = read_wide_or_utf16le_str!(vm, caption_ptr);
     // Dispatch based on the configured message box mode.
     match vm.message_box_mode() {
         MessageBoxMode::Stdout => {
@@ -51,12 +67,12 @@ pub(crate) fn message_box_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
         }
         MessageBoxMode::Silent => {}
     }
-    1
+    message_box_result(utype)
 }
 
 pub(crate) fn message_box_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
     // Read Win32 MessageBoxW arguments from the guest stack.
-    let (_hwnd, text_ptr, caption_ptr, _utype) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    let (_hwnd, text_ptr, caption_ptr, utype) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
     let text = if text_ptr != 0 {
         read_w_string(vm, text_ptr)
     } else {
@@ -81,7 +97,37 @@ pub(crate) fn message_box_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
         }
         MessageBoxMode::Silent => {}
     }
-    1
+    message_box_result(utype)
+}
+
+fn message_box_result(utype: u32) -> u32 {
+    const BUTTONS_OK: &[u32] = &[IDOK];
+    const BUTTONS_OK_CANCEL: &[u32] = &[IDOK, IDCANCEL];
+    const BUTTONS_ABORT_RETRY_IGNORE: &[u32] = &[IDABORT, IDRETRY, IDIGNORE];
+    const BUTTONS_YES_NO_CANCEL: &[u32] = &[IDYES, IDNO, IDCANCEL];
+    const BUTTONS_YES_NO: &[u32] = &[IDYES, IDNO];
+    const BUTTONS_RETRY_CANCEL: &[u32] = &[IDRETRY, IDCANCEL];
+    const BUTTONS_CANCEL_TRY_CONTINUE: &[u32] = &[IDCANCEL, IDTRYAGAIN, IDCONTINUE];
+
+    let buttons = match utype & MB_TYPE_MASK {
+        MB_OK => BUTTONS_OK,
+        MB_OKCANCEL => BUTTONS_OK_CANCEL,
+        MB_ABORTRETRYIGNORE => BUTTONS_ABORT_RETRY_IGNORE,
+        MB_YESNOCANCEL => BUTTONS_YES_NO_CANCEL,
+        MB_YESNO => BUTTONS_YES_NO,
+        MB_RETRYCANCEL => BUTTONS_RETRY_CANCEL,
+        MB_CANCELTRYCONTINUE => BUTTONS_CANCEL_TRY_CONTINUE,
+        _ => BUTTONS_OK,
+    };
+    let default_index = match utype & MB_DEFBUTTON_MASK {
+        MB_DEFBUTTON1 => 0,
+        MB_DEFBUTTON2 => 1,
+        MB_DEFBUTTON3 => 2,
+        MB_DEFBUTTON4 => 3,
+        _ => 0,
+    };
+    let index = default_index.min(buttons.len().saturating_sub(1));
+    buttons[index]
 }
 
 fn show_dialog(vm: &Vm, caption: &str, text: &str) -> bool {

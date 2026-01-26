@@ -6,7 +6,6 @@ mod object;
 
 use crate::vm::windows::guid::format_guid;
 use crate::vm::Vm;
-use crate::vm_args;
 
 use super::bstr::read_utf16_z;
 use super::constants::{OleMethod, E_INVALIDARG, E_NOTIMPL, S_OK, TYPE_E_LIBNOTREGISTERED};
@@ -18,6 +17,7 @@ use methods::{
     typelib_get_typeinfo_of_guid, typelib_get_typeinfo_type, typelib_not_impl,
     typelib_query_interface, typelib_release,
 };
+pub(crate) use object::{type_object_add_ref, type_object_release};
 
 pub(super) const TYPELIB_METHODS: &[OleMethod] = &[
     ("pe_vm.typelib.QueryInterface", 3, typelib_query_interface),

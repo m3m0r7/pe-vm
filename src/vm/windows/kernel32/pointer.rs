@@ -2,7 +2,6 @@
 
 use crate::vm::windows::kernel32::DLL_NAME;
 use crate::vm::Vm;
-use crate::vm_args;
 
 const POINTER_COOKIE: u32 = 0xA5A5_A5A5;
 

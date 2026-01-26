@@ -3,6 +3,7 @@
 mod add;
 mod atomic;
 mod bit;
+mod bound;
 mod control;
 mod core;
 mod extended;
@@ -14,6 +15,7 @@ mod group_fe;
 mod group_ff;
 mod imul;
 mod logic;
+mod mnemonic;
 mod mov;
 mod shift;
 mod sse;
@@ -24,6 +26,7 @@ mod system;
 use crate::vm::{Vm, VmError};
 
 pub(crate) use core::{parse_prefixes, Prefixes};
+use mnemonic::Opcode;
 
 pub(crate) type ExecFn = fn(&mut Vm, u32, Prefixes) -> Result<(), VmError>;
 
@@ -38,13 +41,13 @@ impl InstructionSet {
         }
     }
 
-    pub(crate) fn register(&mut self, opcode: u8, handler: ExecFn) {
+    pub(crate) fn register(&mut self, opcode: Opcode, handler: ExecFn) {
         self.handlers[opcode as usize] = Some(handler);
     }
 
-    pub(crate) fn register_range(&mut self, start: u8, end: u8, handler: ExecFn) {
-        for opcode in start..=end {
-            self.register(opcode, handler);
+    pub(crate) fn register_range(&mut self, start: Opcode, end: Opcode, handler: ExecFn) {
+        for opcode in (start as u8)..=(end as u8) {
+            self.handlers[opcode as usize] = Some(handler);
         }
     }
 
@@ -58,6 +61,12 @@ impl InstructionSet {
         if let Some(handler) = self.handlers[opcode as usize] {
             handler(vm, cursor, prefixes)
         } else {
+            if std::env::var("PE_VM_TRACE_UNSUPPORTED").is_ok() {
+                eprintln!(
+                    "[pe_vm] unsupported opcode 0x{opcode:02X} at cursor=0x{cursor:08X} eip=0x{:08X}",
+                    vm.eip()
+                );
+            }
             Err(VmError::UnsupportedInstruction(opcode))
         }
     }
@@ -71,130 +80,218 @@ impl InstructionSet {
     }
 }
 
-pub(crate) fn register(set: &mut InstructionSet, opcode: u8, handler: ExecFn) {
-    set.register(opcode, handler);
-}
-
-pub(crate) fn register_range(set: &mut InstructionSet, start: u8, end: u8, handler: ExecFn) {
-    set.register_range(start, end, handler);
-}
-
 pub(crate) fn supported_extended_opcodes() -> Vec<u8> {
     extended::supported_opcodes()
 }
 
 pub(crate) fn build_instruction_set() -> InstructionSet {
-    let mut ins = InstructionSet::new();
+    use Opcode::*;
 
-    register(&mut ins, 0x0F, extended::exec);
-    register(&mut ins, 0x00, add::add_rm8_r8);
-    register(&mut ins, 0x01, add::add_rm32_r32);
-    register(&mut ins, 0x02, add::add_r8_rm8);
-    register(&mut ins, 0x03, add::add_r32_rm32);
-    register(&mut ins, 0x04, add::add_al_imm8);
-    register(&mut ins, 0x05, add::add_eax_imm32);
-    register(&mut ins, 0x08, logic::or_rm8_r8);
-    register(&mut ins, 0x09, logic::or_rm32_r32);
-    register(&mut ins, 0x0A, logic::or_r8_rm8);
-    register(&mut ins, 0x0B, logic::or_r32_rm32);
-    register(&mut ins, 0x0C, logic::or_al_imm8);
-    register(&mut ins, 0x0D, logic::or_eax_imm32);
-    register(&mut ins, 0x10, add::adc_rm8_r8);
-    register(&mut ins, 0x11, add::adc_rm32_r32);
-    register(&mut ins, 0x12, add::adc_r8_rm8);
-    register(&mut ins, 0x13, add::adc_r32_rm32);
-    register(&mut ins, 0x14, add::adc_al_imm8);
-    register(&mut ins, 0x15, add::adc_eax_imm32);
-    register(&mut ins, 0x18, sub::sbb_rm8_r8);
-    register(&mut ins, 0x19, sub::sbb_rm32_r32);
-    register(&mut ins, 0x1A, sub::sbb_r8_rm8);
-    register(&mut ins, 0x1B, sub::sbb_r32_rm32);
-    register(&mut ins, 0x1C, sub::sbb_al_imm8);
-    register(&mut ins, 0x1D, sub::sbb_eax_imm32);
-    register(&mut ins, 0x20, logic::and_rm8_r8);
-    register(&mut ins, 0x21, logic::and_rm32_r32);
-    register(&mut ins, 0x22, logic::and_r8_rm8);
-    register(&mut ins, 0x23, logic::and_r32_rm32);
-    register(&mut ins, 0x24, logic::and_al_imm8);
-    register(&mut ins, 0x25, logic::and_eax_imm32);
-    register(&mut ins, 0x28, sub::sub_rm8_r8);
-    register(&mut ins, 0x29, sub::sub_rm32_r32);
-    register(&mut ins, 0x2A, sub::sub_r8_rm8);
-    register(&mut ins, 0x2B, sub::sub_r32_rm32);
-    register(&mut ins, 0x2C, sub::sub_al_imm8);
-    register(&mut ins, 0x2D, sub::sub_eax_imm32);
-    register(&mut ins, 0x30, logic::xor_rm8_r8);
-    register(&mut ins, 0x31, logic::xor_rm32_r32);
-    register(&mut ins, 0x32, logic::xor_r8_rm8);
-    register(&mut ins, 0x33, logic::xor_r32_rm32);
-    register(&mut ins, 0x34, logic::xor_al_imm8);
-    register(&mut ins, 0x35, logic::xor_eax_imm32);
-    register(&mut ins, 0x38, sub::cmp_rm8_r8);
-    register(&mut ins, 0x39, sub::cmp_rm32_r32);
-    register(&mut ins, 0x3A, sub::cmp_r8_rm8);
-    register(&mut ins, 0x3B, sub::cmp_r32_rm32);
-    register(&mut ins, 0x3C, sub::cmp_al_imm8);
-    register(&mut ins, 0x3D, sub::cmp_eax_imm32);
-    register_range(&mut ins, 0x40, 0x47, add::inc_reg);
-    register_range(&mut ins, 0x48, 0x4F, sub::dec_reg);
-    register_range(&mut ins, 0x50, 0x57, stack::push_reg);
-    register_range(&mut ins, 0x58, 0x5F, stack::pop_reg);
-    register(&mut ins, 0x6A, stack::push_imm8);
-    register(&mut ins, 0x68, stack::push_imm32);
-    register(&mut ins, 0x69, imul::imul_rm32_imm32);
-    register(&mut ins, 0x6B, imul::imul_rm32_imm8);
-    register_range(&mut ins, 0x70, 0x7F, control::jcc_rel8);
-    register(&mut ins, 0x80, group1::exec_group1_8);
-    register(&mut ins, 0x81, group1::exec_group1_32);
-    register(&mut ins, 0x83, group1::exec_group1_32);
-    register(&mut ins, 0x84, logic::test_rm8_r8);
-    register(&mut ins, 0x85, logic::test_rm32_r32);
-    register(&mut ins, 0x87, atomic::xchg_rm32_r32);
-    register(&mut ins, 0x88, mov::mov_rm8_r8);
-    register(&mut ins, 0x89, mov::mov_rm32_r32);
-    register(&mut ins, 0x8A, mov::mov_r8_rm8);
-    register(&mut ins, 0x8B, mov::mov_r32_rm32);
-    register(&mut ins, 0x8C, mov::mov_seg_to_rm16);
-    register(&mut ins, 0x8D, mov::lea);
-    register(&mut ins, 0x8F, stack::pop_rm32);
-    register(&mut ins, 0x90, system::nop);
-    register_range(&mut ins, 0x91, 0x97, atomic::xchg_eax_reg);
-    register(&mut ins, 0x9C, stack::pushfd);
-    register(&mut ins, 0x99, system::cdq);
-    register(&mut ins, 0xA1, mov::mov_moffs_to_eax);
-    register(&mut ins, 0xA3, mov::mov_eax_to_moffs);
-    register(&mut ins, 0xA4, mov::movsb);
-    register(&mut ins, 0xA5, mov::movsd);
-    register(&mut ins, 0xAA, mov::stosb);
-    register(&mut ins, 0xAB, mov::stosd);
-    register(&mut ins, 0xAE, mov::scasb);
-    register(&mut ins, 0xAF, mov::scasd);
-    register(&mut ins, 0xA8, logic::test_al_imm8);
-    register(&mut ins, 0xA9, logic::test_eax_imm32);
-    register_range(&mut ins, 0xB0, 0xB7, mov::mov_r8_imm8);
-    register_range(&mut ins, 0xB8, 0xBF, mov::mov_r32_imm32);
-    register(&mut ins, 0xC0, shift::shift_rm8_imm8);
-    register(&mut ins, 0xC1, shift::shift_rm32_imm8);
-    register(&mut ins, 0xC2, control::ret_imm16);
-    register(&mut ins, 0xC3, control::ret_near);
-    register(&mut ins, 0xC6, mov::mov_rm8_imm8);
-    register(&mut ins, 0xC7, mov::mov_rm32_imm32);
-    register(&mut ins, 0xC9, stack::leave);
-    register(&mut ins, 0xCC, system::int3);
-    register(&mut ins, 0xCD, system::int);
-    register(&mut ins, 0xD6, system::salc);
-    register_range(&mut ins, 0xD8, 0xDF, fpu::exec);
-    register(&mut ins, 0xD0, shift::shift_rm8_1);
-    register(&mut ins, 0xD1, shift::shift_rm32_1);
-    register(&mut ins, 0xD2, shift::shift_rm8_cl);
-    register(&mut ins, 0xD3, shift::shift_rm32_cl);
-    register(&mut ins, 0xE8, control::call_rel32);
-    register(&mut ins, 0xE9, control::jmp_rel32);
-    register(&mut ins, 0xEB, control::jmp_rel8);
-    register(&mut ins, 0xF6, group_f6::exec);
-    register(&mut ins, 0xF7, group_f7::exec);
-    register(&mut ins, 0xFE, group_fe::exec);
-    register(&mut ins, 0xFF, group_ff::exec);
+    let mut inst = InstructionSet::new();
 
-    ins
+    // Extended prefix
+    inst.register(Extended, extended::exec);
+
+    // ADD instructions
+    inst.register(AddRm8R8, add::add_rm8_r8);
+    inst.register(AddRm32R32, add::add_rm32_r32);
+    inst.register(AddR8Rm8, add::add_r8_rm8);
+    inst.register(AddR32Rm32, add::add_r32_rm32);
+    inst.register(AddAlImm8, add::add_al_imm8);
+    inst.register(AddEaxImm32, add::add_eax_imm32);
+
+    // OR instructions
+    inst.register(OrRm8R8, logic::or_rm8_r8);
+    inst.register(OrRm32R32, logic::or_rm32_r32);
+    inst.register(OrR8Rm8, logic::or_r8_rm8);
+    inst.register(OrR32Rm32, logic::or_r32_rm32);
+    inst.register(OrAlImm8, logic::or_al_imm8);
+    inst.register(OrEaxImm32, logic::or_eax_imm32);
+
+    // ADC instructions
+    inst.register(AdcRm8R8, add::adc_rm8_r8);
+    inst.register(AdcRm32R32, add::adc_rm32_r32);
+    inst.register(AdcR8Rm8, add::adc_r8_rm8);
+    inst.register(AdcR32Rm32, add::adc_r32_rm32);
+    inst.register(AdcAlImm8, add::adc_al_imm8);
+    inst.register(AdcEaxImm32, add::adc_eax_imm32);
+
+    // SBB instructions
+    inst.register(SbbRm8R8, sub::sbb_rm8_r8);
+    inst.register(SbbRm32R32, sub::sbb_rm32_r32);
+    inst.register(SbbR8Rm8, sub::sbb_r8_rm8);
+    inst.register(SbbR32Rm32, sub::sbb_r32_rm32);
+    inst.register(SbbAlImm8, sub::sbb_al_imm8);
+    inst.register(SbbEaxImm32, sub::sbb_eax_imm32);
+
+    // AND instructions
+    inst.register(AndRm8R8, logic::and_rm8_r8);
+    inst.register(AndRm32R32, logic::and_rm32_r32);
+    inst.register(AndR8Rm8, logic::and_r8_rm8);
+    inst.register(AndR32Rm32, logic::and_r32_rm32);
+    inst.register(AndAlImm8, logic::and_al_imm8);
+    inst.register(AndEaxImm32, logic::and_eax_imm32);
+
+    // SUB instructions
+    inst.register(SubRm8R8, sub::sub_rm8_r8);
+    inst.register(SubRm32R32, sub::sub_rm32_r32);
+    inst.register(SubR8Rm8, sub::sub_r8_rm8);
+    inst.register(SubR32Rm32, sub::sub_r32_rm32);
+    inst.register(SubAlImm8, sub::sub_al_imm8);
+    inst.register(SubEaxImm32, sub::sub_eax_imm32);
+
+    // XOR instructions
+    inst.register(XorRm8R8, logic::xor_rm8_r8);
+    inst.register(XorRm32R32, logic::xor_rm32_r32);
+    inst.register(XorR8Rm8, logic::xor_r8_rm8);
+    inst.register(XorR32Rm32, logic::xor_r32_rm32);
+    inst.register(XorAlImm8, logic::xor_al_imm8);
+    inst.register(XorEaxImm32, logic::xor_eax_imm32);
+
+    // CMP instructions
+    inst.register(CmpRm8R8, sub::cmp_rm8_r8);
+    inst.register(CmpRm32R32, sub::cmp_rm32_r32);
+    inst.register(CmpR8Rm8, sub::cmp_r8_rm8);
+    inst.register(CmpR32Rm32, sub::cmp_r32_rm32);
+    inst.register(CmpAlImm8, sub::cmp_al_imm8);
+    inst.register(CmpEaxImm32, sub::cmp_eax_imm32);
+
+    // INC register
+    inst.register_range(IncEax, IncEdi, add::inc_reg);
+
+    // DEC register
+    inst.register_range(DecEax, DecEdi, sub::dec_reg);
+
+    // PUSH register
+    inst.register_range(PushEax, PushEdi, stack::push_reg);
+
+    // POP register
+    inst.register_range(PopEax, PopEdi, stack::pop_reg);
+
+    // BOUND instruction
+    inst.register(Bound, bound::bound);
+
+    // PUSH/IMUL immediates
+    inst.register(PushImm32, stack::push_imm32);
+    inst.register(ImulRm32Imm32, imul::imul_rm32_imm32);
+    inst.register(PushImm8, stack::push_imm8);
+    inst.register(ImulRm32Imm8, imul::imul_rm32_imm8);
+
+    // I/O string instructions
+    inst.register(Insb, system::insb);
+    inst.register(Insd, system::insd);
+    inst.register(Outsb, system::outsb);
+    inst.register(Outsd, system::outsd);
+
+    // Jcc rel8
+    inst.register_range(Jo, Jg, control::jcc_rel8);
+
+    // Group 1 instructions
+    inst.register(Group1Rm8Imm8, group1::exec_group1_8);
+    inst.register(Group1Rm32Imm32, group1::exec_group1_32);
+    inst.register(Group1Rm32Imm8, group1::exec_group1_32);
+
+    // TEST instructions
+    inst.register(TestRm8R8, logic::test_rm8_r8);
+    inst.register(TestRm32R32, logic::test_rm32_r32);
+
+    // XCHG
+    inst.register(XchgRm32R32, atomic::xchg_rm32_r32);
+
+    // MOV instructions
+    inst.register(MovRm8R8, mov::mov_rm8_r8);
+    inst.register(MovRm32R32, mov::mov_rm32_r32);
+    inst.register(MovR8Rm8, mov::mov_r8_rm8);
+    inst.register(MovR32Rm32, mov::mov_r32_rm32);
+    inst.register(MovSegToRm16, mov::mov_seg_to_rm16);
+    inst.register(Lea, mov::lea);
+    inst.register(PopRm32, stack::pop_rm32);
+
+    // NOP
+    inst.register(Nop, system::nop);
+
+    // XCHG EAX, reg
+    inst.register_range(XchgEaxEcx, XchgEaxEdi, atomic::xchg_eax_reg);
+
+    // CDQ, FWAIT, PUSHFD, POPFD
+    inst.register(Cdq, system::cdq);
+    inst.register(Fwait, system::fwait);
+    inst.register(Pushfd, stack::pushfd);
+    inst.register(Popfd, stack::popfd);
+
+    // MOV with memory offset
+    inst.register(MovMoffsToAl, mov::mov_moffs_to_al);
+    inst.register(MovMoffsToEax, mov::mov_moffs_to_eax);
+    inst.register(MovAlToMoffs, mov::mov_al_to_moffs);
+    inst.register(MovEaxToMoffs, mov::mov_eax_to_moffs);
+
+    // String operations
+    inst.register(Movsb, mov::movsb);
+    inst.register(Movsd, mov::movsd);
+    inst.register(TestAlImm8, logic::test_al_imm8);
+    inst.register(TestEaxImm32, logic::test_eax_imm32);
+    inst.register(Stosb, mov::stosb);
+    inst.register(Stosd, mov::stosd);
+    inst.register(Lodsb, mov::lodsb);
+    inst.register(Lodsd, mov::lodsd);
+    inst.register(Scasb, mov::scasb);
+    inst.register(Scasd, mov::scasd);
+
+    // MOV r8, imm8
+    inst.register_range(MovAlImm8, MovBhImm8, mov::mov_r8_imm8);
+
+    // MOV r32, imm32
+    inst.register_range(MovEaxImm32, MovEdiImm32, mov::mov_r32_imm32);
+
+    // Shift instructions
+    inst.register(ShiftRm8Imm8, shift::shift_rm8_imm8);
+    inst.register(ShiftRm32Imm8, shift::shift_rm32_imm8);
+
+    // RET instructions
+    inst.register(RetImm16, control::ret_imm16);
+    inst.register(RetNear, control::ret_near);
+
+    // MOV r/m, imm
+    inst.register(MovRm8Imm8, mov::mov_rm8_imm8);
+    inst.register(MovRm32Imm32, mov::mov_rm32_imm32);
+
+    // LEAVE
+    inst.register(Leave, stack::leave);
+
+    // INT instructions
+    inst.register(Int3, system::int3);
+    inst.register(Int, system::int);
+
+    // Shift by 1 or CL
+    inst.register(ShiftRm8By1, shift::shift_rm8_1);
+    inst.register(ShiftRm32By1, shift::shift_rm32_1);
+    inst.register(ShiftRm8ByCl, shift::shift_rm8_cl);
+    inst.register(ShiftRm32ByCl, shift::shift_rm32_cl);
+
+    // SALC
+    inst.register(Salc, system::salc);
+
+    // FPU instructions
+    inst.register_range(FpuD8, FpuDF, fpu::exec);
+
+    // CALL/JMP
+    inst.register(CallRel32, control::call_rel32);
+    inst.register(JmpRel32, control::jmp_rel32);
+    inst.register(JmpRel8, control::jmp_rel8);
+
+    // I/O instructions
+    inst.register(InAlDx, system::in_al_dx);
+    inst.register(InEaxDx, system::in_eax_dx);
+    inst.register(OutDxAl, system::out_dx_al);
+    inst.register(OutDxEax, system::out_dx_eax);
+
+    // Group instructions
+    inst.register(Cld, system::cld);
+    inst.register(Std, system::std);
+    inst.register(GroupF6, group_f6::exec);
+    inst.register(GroupF7, group_f7::exec);
+    inst.register(GroupFE, group_fe::exec);
+    inst.register(GroupFF, group_ff::exec);
+
+    inst
 }

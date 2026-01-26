@@ -2,7 +2,6 @@
 
 use crate::vm::windows::kernel32::DLL_NAME;
 use crate::vm::Vm;
-use crate::vm_args;
 
 pub fn register(vm: &mut Vm) {
     vm.register_import_stdcall(DLL_NAME, "TlsAlloc", crate::vm::stdcall_args(0), tls_alloc);

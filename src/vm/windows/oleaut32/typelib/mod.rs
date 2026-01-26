@@ -20,6 +20,7 @@ pub struct TypeLib {
 #[derive(Debug, Clone)]
 pub struct TypeInfoData {
     pub guid: [u8; 16],
+    pub name: Option<String>,
     pub typekind: u32,
     pub c_funcs: u16,
     pub c_vars: u16,
@@ -32,6 +33,7 @@ pub struct TypeInfoData {
 #[derive(Debug, Clone)]
 pub struct FuncDesc {
     pub memid: u32,
+    pub name: Option<String>,
     pub invkind: u16,
     pub callconv: u16,
     pub vtable_offset: u16,
@@ -61,7 +63,7 @@ pub(crate) fn get_typeinfo(id: u32) -> Option<TypeInfoData> {
     store::get_typeinfo(id)
 }
 
-pub(crate) fn load_from_bytes(bytes: &[u8]) -> Result<TypeLib, VmError> {
+pub fn load_from_bytes(bytes: &[u8]) -> Result<TypeLib, VmError> {
     if bytes.len() >= 4 {
         let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         if magic == MSFT_SIGNATURE {

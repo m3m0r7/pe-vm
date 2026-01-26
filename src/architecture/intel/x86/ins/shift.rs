@@ -2,7 +2,9 @@
 
 use crate::vm::{Vm, VmError, REG_CL};
 
-use super::core::{decode_modrm, read_rm32, read_rm8, write_rm32, write_rm8, ModRm, Prefixes};
+use super::core::{
+    decode_modrm, parity_even, read_rm32, read_rm8, write_rm32, write_rm8, ModRm, Prefixes,
+};
 
 fn exec_shift_rm32(
     vm: &mut Vm,
@@ -21,7 +23,7 @@ fn exec_shift_rm32(
             } else {
                 vm.of()
             };
-            vm.set_flags(vm.zf(), vm.sf(), of, cf);
+            vm.set_flags(vm.zf(), vm.sf(), of, cf, vm.pf());
             write_rm32(vm, modrm, prefixes.segment_base, result)?;
         }
         1 => {
@@ -34,7 +36,7 @@ fn exec_shift_rm32(
                 vm.of()
             };
             write_rm32(vm, modrm, prefixes.segment_base, result)?;
-            vm.set_flags(vm.zf(), vm.sf(), of, cf);
+            vm.set_flags(vm.zf(), vm.sf(), of, cf, vm.pf());
         }
         2 => {
             let value = read_rm32(vm, modrm, prefixes.segment_base)?;
@@ -49,7 +51,7 @@ fn exec_shift_rm32(
                 vm.of()
             };
             write_rm32(vm, modrm, prefixes.segment_base, result)?;
-            vm.set_flags(vm.zf(), vm.sf(), of, cf);
+            vm.set_flags(vm.zf(), vm.sf(), of, cf, vm.pf());
         }
         3 => {
             let value = read_rm32(vm, modrm, prefixes.segment_base)?;
@@ -64,7 +66,7 @@ fn exec_shift_rm32(
                 vm.of()
             };
             write_rm32(vm, modrm, prefixes.segment_base, result)?;
-            vm.set_flags(vm.zf(), vm.sf(), of, cf);
+            vm.set_flags(vm.zf(), vm.sf(), of, cf, vm.pf());
         }
         4 => {
             let value = read_rm32(vm, modrm, prefixes.segment_base)?;
@@ -75,7 +77,8 @@ fn exec_shift_rm32(
             } else {
                 vm.of()
             };
-            vm.set_flags(result == 0, (result & 0x8000_0000) != 0, of, cf);
+            let pf = parity_even(result as u8);
+            vm.set_flags(result == 0, (result & 0x8000_0000) != 0, of, cf, pf);
             write_rm32(vm, modrm, prefixes.segment_base, result)?;
         }
         5 => {
@@ -87,7 +90,8 @@ fn exec_shift_rm32(
             } else {
                 false
             };
-            vm.set_flags(result == 0, (result & 0x8000_0000) != 0, of, cf);
+            let pf = parity_even(result as u8);
+            vm.set_flags(result == 0, (result & 0x8000_0000) != 0, of, cf, pf);
             write_rm32(vm, modrm, prefixes.segment_base, result)?;
         }
         6 => {
@@ -99,7 +103,8 @@ fn exec_shift_rm32(
             } else {
                 vm.of()
             };
-            vm.set_flags(result == 0, (result & 0x8000_0000) != 0, of, cf);
+            let pf = parity_even(result as u8);
+            vm.set_flags(result == 0, (result & 0x8000_0000) != 0, of, cf, pf);
             write_rm32(vm, modrm, prefixes.segment_base, result)?;
         }
         7 => {
@@ -107,7 +112,8 @@ fn exec_shift_rm32(
             let signed = value as i32;
             let result = (signed >> count) as u32;
             let cf = ((value >> (count - 1)) & 1) != 0;
-            vm.set_flags(result == 0, (result & 0x8000_0000) != 0, false, cf);
+            let pf = parity_even(result as u8);
+            vm.set_flags(result == 0, (result & 0x8000_0000) != 0, false, cf, pf);
             write_rm32(vm, modrm, prefixes.segment_base, result)?;
         }
         _ => return Err(VmError::UnsupportedInstruction(opcode)),
@@ -136,7 +142,7 @@ fn exec_shift_rm8(
             } else {
                 vm.of()
             };
-            vm.set_flags(vm.zf(), vm.sf(), of, cf);
+            vm.set_flags(vm.zf(), vm.sf(), of, cf, vm.pf());
             write_rm8(vm, modrm, prefixes.segment_base, result)?;
         }
         1 => {
@@ -153,7 +159,7 @@ fn exec_shift_rm8(
                 vm.of()
             };
             write_rm8(vm, modrm, prefixes.segment_base, result)?;
-            vm.set_flags(vm.zf(), vm.sf(), of, cf);
+            vm.set_flags(vm.zf(), vm.sf(), of, cf, vm.pf());
         }
         2 => {
             let count = count % 9;
@@ -172,7 +178,7 @@ fn exec_shift_rm8(
                 vm.of()
             };
             write_rm8(vm, modrm, prefixes.segment_base, result)?;
-            vm.set_flags(vm.zf(), vm.sf(), of, cf);
+            vm.set_flags(vm.zf(), vm.sf(), of, cf, vm.pf());
         }
         3 => {
             let count = count % 9;
@@ -191,7 +197,7 @@ fn exec_shift_rm8(
                 vm.of()
             };
             write_rm8(vm, modrm, prefixes.segment_base, result)?;
-            vm.set_flags(vm.zf(), vm.sf(), of, cf);
+            vm.set_flags(vm.zf(), vm.sf(), of, cf, vm.pf());
         }
         4 => {
             let value = read_rm8(vm, modrm, prefixes.segment_base)?;
@@ -205,7 +211,8 @@ fn exec_shift_rm8(
             } else {
                 vm.of()
             };
-            vm.set_flags(result == 0, (result & 0x80) != 0, of, cf);
+            let pf = parity_even(result);
+            vm.set_flags(result == 0, (result & 0x80) != 0, of, cf, pf);
             write_rm8(vm, modrm, prefixes.segment_base, result)?;
         }
         5 => {
@@ -220,7 +227,8 @@ fn exec_shift_rm8(
             } else {
                 false
             };
-            vm.set_flags(result == 0, (result & 0x80) != 0, of, cf);
+            let pf = parity_even(result);
+            vm.set_flags(result == 0, (result & 0x80) != 0, of, cf, pf);
             write_rm8(vm, modrm, prefixes.segment_base, result)?;
         }
         6 => {
@@ -235,7 +243,8 @@ fn exec_shift_rm8(
             } else {
                 vm.of()
             };
-            vm.set_flags(result == 0, (result & 0x80) != 0, of, cf);
+            let pf = parity_even(result);
+            vm.set_flags(result == 0, (result & 0x80) != 0, of, cf, pf);
             write_rm8(vm, modrm, prefixes.segment_base, result)?;
         }
         7 => {
@@ -248,7 +257,8 @@ fn exec_shift_rm8(
                     ((value >> (count - 1)) & 1) != 0,
                 )
             };
-            vm.set_flags(result == 0, (result & 0x80) != 0, false, cf);
+            let pf = parity_even(result);
+            vm.set_flags(result == 0, (result & 0x80) != 0, false, cf, pf);
             write_rm8(vm, modrm, prefixes.segment_base, result)?;
         }
         _ => return Err(VmError::UnsupportedInstruction(opcode)),

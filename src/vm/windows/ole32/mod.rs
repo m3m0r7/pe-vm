@@ -2,19 +2,28 @@
 
 pub const DLL_NAME: &str = "ole32.dll";
 
+mod stream;
+
+use crate::vm::windows::com::object::vtable_fn;
+use crate::vm::windows::com::runtime::instance::{create_instance_with_iid, detect_thiscall};
+use crate::vm::windows::com::runtime::loader;
 use crate::vm::windows::{get_registry, registry::RegistryValue};
-use crate::vm::{Vm, VmError};
-use crate::vm_args;
+use crate::vm::{Value, Vm, VmError};
 
 use super::guid::{format_guid, parse_guid};
 
 const S_OK: u32 = 0;
 const E_INVALIDARG: u32 = 0x8007_0057;
 const E_NOTIMPL: u32 = 0x8000_4001;
+const E_NOINTERFACE: u32 = 0x8000_4002;
 const CLASS_E_CLASSNOTAVAILABLE: u32 = 0x8004_0111;
+const CLASS_E_NOAGGREGATION: u32 = 0x8004_0110;
 const CO_E_CLASSSTRING: u32 = 0x8004_010F;
+const CLSCTX_INPROC_SERVER: u32 = 0x0000_0001;
+const IID_ICLASSFACTORY: &str = "{00000001-0000-0000-C000-000000000046}";
 
 pub fn register(vm: &mut Vm) {
+    stream::register_stream_imports(vm);
     vm.register_import_stdcall(
         DLL_NAME,
         "CLSIDFromString",
@@ -62,6 +71,48 @@ pub fn register(vm: &mut Vm) {
         "CoTaskMemFree",
         crate::vm::stdcall_args(1),
         co_task_mem_free,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "CoInitialize",
+        crate::vm::stdcall_args(1),
+        co_initialize,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "CoUninitialize",
+        crate::vm::stdcall_args(0),
+        co_uninitialize,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "CoRegisterClassObject",
+        crate::vm::stdcall_args(5),
+        co_register_class_object,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "CoRevokeClassObject",
+        crate::vm::stdcall_args(1),
+        co_revoke_class_object,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "CoResumeClassObjects",
+        crate::vm::stdcall_args(0),
+        co_resume_class_objects,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "CoAddRefServerProcess",
+        crate::vm::stdcall_args(0),
+        co_add_ref_server_process,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "CoReleaseServerProcess",
+        crate::vm::stdcall_args(0),
+        co_release_server_process,
     );
     vm.register_import_stdcall(
         DLL_NAME,
@@ -204,31 +255,248 @@ fn string_from_guid2(vm: &mut Vm, stack_ptr: u32) -> u32 {
 
 // CoCreateInstance(...)
 fn co_create_instance(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    CLASS_E_CLASSNOTAVAILABLE
+    let (clsid_ptr, outer, clsctx, riid_ptr, out_ptr) =
+        vm_args!(_vm, _stack_ptr; u32, u32, u32, u32, u32);
+    if clsid_ptr == 0 || riid_ptr == 0 || out_ptr == 0 {
+        if out_ptr != 0 {
+            let _ = _vm.write_u32(out_ptr, 0);
+        }
+        return CLASS_E_CLASSNOTAVAILABLE;
+    }
+    if outer != 0 {
+        let _ = _vm.write_u32(out_ptr, 0);
+        return CLASS_E_NOAGGREGATION;
+    }
+    if clsctx != 0 && (clsctx & CLSCTX_INPROC_SERVER) == 0 {
+        let _ = _vm.write_u32(out_ptr, 0);
+        return CLASS_E_CLASSNOTAVAILABLE;
+    }
+    let clsid = match read_guid(_vm, clsid_ptr) {
+        Ok(value) => format_guid(&value),
+        Err(_) => return E_INVALIDARG,
+    };
+    let (_, dll_path, _host_path) = match loader::resolve_inproc_path(_vm, &clsid) {
+        Ok(value) => value,
+        Err(_) => {
+            let _ = _vm.write_u32(out_ptr, 0);
+            return CLASS_E_CLASSNOTAVAILABLE;
+        }
+    };
+    let module_base = match _vm.load_module_from_path(&dll_path) {
+        Ok(base) => base,
+        Err(_) => {
+            let _ = _vm.write_u32(out_ptr, 0);
+            return CLASS_E_CLASSNOTAVAILABLE;
+        }
+    };
+    let Some(module) = _vm.module_by_handle(module_base) else {
+        let _ = _vm.write_u32(out_ptr, 0);
+        return CLASS_E_CLASSNOTAVAILABLE;
+    };
+    let Some(rva) = module.pe.export_rva("DllGetClassObject") else {
+        let _ = _vm.write_u32(out_ptr, 0);
+        return CLASS_E_CLASSNOTAVAILABLE;
+    };
+    let entry = module_base.wrapping_add(rva);
+    let mut iid_factory_ptr = 0u32;
+    let mut factory_out = 0u32;
+    let mut class_factory = 0u32;
+    let result = (|| -> Result<u32, u32> {
+        let Some(iid_factory_bytes) = parse_guid(IID_ICLASSFACTORY) else {
+            let _ = _vm.write_u32(out_ptr, 0);
+            return Err(E_INVALIDARG);
+        };
+        iid_factory_ptr = match _vm.alloc_bytes(&iid_factory_bytes, 4) {
+            Ok(ptr) => ptr,
+            Err(_) => {
+                let _ = _vm.write_u32(out_ptr, 0);
+                return Err(E_INVALIDARG);
+            }
+        };
+        factory_out = match _vm.alloc_bytes(&[0u8; 4], 4) {
+            Ok(ptr) => ptr,
+            Err(_) => {
+                let _ = _vm.write_u32(out_ptr, 0);
+                return Err(E_INVALIDARG);
+            }
+        };
+        let hr = match _vm.execute_at_with_stack(
+            entry,
+            &[
+                Value::U32(clsid_ptr),
+                Value::U32(iid_factory_ptr),
+                Value::U32(factory_out),
+            ],
+        ) {
+            Ok(value) => value,
+            Err(_) => {
+                let _ = _vm.write_u32(out_ptr, 0);
+                return Err(CLASS_E_CLASSNOTAVAILABLE);
+            }
+        };
+        if hr != 0 {
+            let _ = _vm.write_u32(out_ptr, 0);
+            return Err(hr);
+        }
+        class_factory = _vm.read_u32(factory_out).unwrap_or(0);
+        if class_factory == 0 {
+            let _ = _vm.write_u32(out_ptr, 0);
+            return Err(CLASS_E_CLASSNOTAVAILABLE);
+        }
+        let create_instance = match vtable_fn(_vm, class_factory, 3) {
+            Ok(ptr) => ptr,
+            Err(_) => {
+                let _ = _vm.write_u32(out_ptr, 0);
+                return Err(CLASS_E_CLASSNOTAVAILABLE);
+            }
+        };
+        let create_thiscall = detect_thiscall(_vm, create_instance);
+        let riid = match read_guid(_vm, riid_ptr) {
+            Ok(value) => format_guid(&value),
+            Err(_) => {
+                let _ = _vm.write_u32(out_ptr, 0);
+                return Err(E_INVALIDARG);
+            }
+        };
+        let (hr, instance_ptr) = match create_instance_with_iid(
+            _vm,
+            create_instance,
+            class_factory,
+            &riid,
+            create_thiscall,
+        ) {
+            Ok(value) => value,
+            Err(err) => {
+                let _ = _vm.write_u32(out_ptr, 0);
+                return Err(match err {
+                    VmError::Com(code) => code,
+                    _ => CLASS_E_CLASSNOTAVAILABLE,
+                });
+            }
+        };
+        if hr != 0 || instance_ptr == 0 {
+            let _ = _vm.write_u32(out_ptr, 0);
+            return Err(if hr != 0 { hr } else { E_NOINTERFACE });
+        }
+        let _ = _vm.write_u32(out_ptr, instance_ptr);
+        Ok(S_OK)
+    })();
+    free_if_heap(_vm, iid_factory_ptr);
+    free_if_heap(_vm, factory_out);
+    if class_factory != 0 {
+        release_interface(_vm, class_factory);
+    }
+    match result {
+        Ok(code) => code,
+        Err(code) => code,
+    }
 }
 
 // CoGetClassObject(...)
 fn co_get_class_object(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    CLASS_E_CLASSNOTAVAILABLE
+    let (clsid_ptr, clsctx, _server_info, riid_ptr, out_ptr) =
+        vm_args!(_vm, _stack_ptr; u32, u32, u32, u32, u32);
+    if clsid_ptr == 0 || riid_ptr == 0 || out_ptr == 0 {
+        if out_ptr != 0 {
+            let _ = _vm.write_u32(out_ptr, 0);
+        }
+        return CLASS_E_CLASSNOTAVAILABLE;
+    }
+    if clsctx != 0 && (clsctx & CLSCTX_INPROC_SERVER) == 0 {
+        let _ = _vm.write_u32(out_ptr, 0);
+        return CLASS_E_CLASSNOTAVAILABLE;
+    }
+    let clsid = match read_guid(_vm, clsid_ptr) {
+        Ok(value) => format_guid(&value),
+        Err(_) => return E_INVALIDARG,
+    };
+    let (_, dll_path, _host_path) = match loader::resolve_inproc_path(_vm, &clsid) {
+        Ok(value) => value,
+        Err(_) => {
+            let _ = _vm.write_u32(out_ptr, 0);
+            return CLASS_E_CLASSNOTAVAILABLE;
+        }
+    };
+    let module_base = match _vm.load_module_from_path(&dll_path) {
+        Ok(base) => base,
+        Err(_) => {
+            let _ = _vm.write_u32(out_ptr, 0);
+            return CLASS_E_CLASSNOTAVAILABLE;
+        }
+    };
+    let Some(module) = _vm.module_by_handle(module_base) else {
+        let _ = _vm.write_u32(out_ptr, 0);
+        return CLASS_E_CLASSNOTAVAILABLE;
+    };
+    let Some(rva) = module.pe.export_rva("DllGetClassObject") else {
+        let _ = _vm.write_u32(out_ptr, 0);
+        return CLASS_E_CLASSNOTAVAILABLE;
+    };
+    let entry = module_base.wrapping_add(rva);
+    match _vm.execute_at_with_stack(
+        entry,
+        &[Value::U32(clsid_ptr), Value::U32(riid_ptr), Value::U32(out_ptr)],
+    ) {
+        Ok(value) => value,
+        Err(_) => {
+            let _ = _vm.write_u32(out_ptr, 0);
+            CLASS_E_CLASSNOTAVAILABLE
+        }
+    }
 }
 
 // CoTaskMemAlloc(size)
 fn co_task_mem_alloc(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (size,) = vm_args!(vm, stack_ptr; u32);
-    let buf = vec![0u8; size as usize];
-    vm.alloc_bytes(&buf, 8).unwrap_or(0)
+    vm.heap_alloc(size as usize)
 }
 
 // CoTaskMemRealloc(ptr, size)
 fn co_task_mem_realloc(vm: &mut Vm, stack_ptr: u32) -> u32 {
-    let (_, size) = vm_args!(vm, stack_ptr; u32, u32);
-    let buf = vec![0u8; size as usize];
-    vm.alloc_bytes(&buf, 8).unwrap_or(0)
+    let (ptr, size) = vm_args!(vm, stack_ptr; u32, u32);
+    vm.heap_realloc(ptr, size as usize)
 }
 
 // CoTaskMemFree(ptr)
 fn co_task_mem_free(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (ptr,) = vm_args!(_vm, _stack_ptr; u32);
+    if ptr == 0 {
+        return 0;
+    }
+    let _ = _vm.heap_free(ptr);
     0
+}
+
+fn co_initialize(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    S_OK
+}
+
+fn co_uninitialize(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0
+}
+
+fn co_register_class_object(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_clsid, _unk, _ctx, _flags, out_ptr) = vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    if out_ptr != 0 {
+        let _ = vm.write_u32(out_ptr, 1);
+    }
+    S_OK
+}
+
+fn co_revoke_class_object(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    S_OK
+}
+
+fn co_resume_class_objects(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    S_OK
+}
+
+fn co_add_ref_server_process(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    1
+}
+
+fn co_release_server_process(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    1
 }
 
 // CreateDataAdviseHolder(...)
@@ -300,7 +568,7 @@ fn ole_reg_enum_verbs(vm: &mut Vm, stack_ptr: u32) -> u32 {
 
 // CreateStreamOnHGlobal(...)
 fn create_stream_on_hglobal(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    E_NOTIMPL
+    stream::create_stream_on_hglobal(_vm, _stack_ptr)
 }
 
 // Read a null-terminated UTF-16 string.
@@ -327,11 +595,33 @@ fn read_guid(vm: &Vm, ptr: u32) -> Result<[u8; 16], VmError> {
     Ok(out)
 }
 
+fn release_interface(vm: &mut Vm, obj_ptr: u32) {
+    if obj_ptr == 0 || !vm.contains_addr(obj_ptr) {
+        return;
+    }
+    let Ok(entry) = vtable_fn(vm, obj_ptr, 2) else {
+        return;
+    };
+    if detect_thiscall(vm, entry) {
+        let _ = vm.execute_at_with_stack_with_ecx(entry, obj_ptr, &[]);
+    } else {
+        let _ = vm.execute_at_with_stack(entry, &[Value::U32(obj_ptr)]);
+    }
+}
+
+fn free_if_heap(vm: &mut Vm, ptr: u32) {
+    if ptr == 0 {
+        return;
+    }
+    if vm.heap_size(ptr).is_some() {
+        let _ = vm.heap_free(ptr);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::vm::{Architecture, VmConfig};
-    use crate::vm_set_args;
 
     fn create_test_vm() -> Vm {
         let mut vm = Vm::new(VmConfig::new().architecture(Architecture::X86)).expect("vm");

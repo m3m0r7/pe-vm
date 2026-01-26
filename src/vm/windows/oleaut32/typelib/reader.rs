@@ -11,23 +11,29 @@ pub(super) struct SegDir {
     pub(super) typeinfo_tab: SegEntry,
     pub(super) guid_tab: SegEntry,
     pub(super) typdesc_tab: SegEntry,
+    pub(super) name_tab: SegEntry,
+    pub(super) _string_tab: SegEntry,
 }
 
 impl SegDir {
     pub(super) fn read(reader: &Reader, offset: usize) -> Result<Self, VmError> {
-        let entry_size = 8usize;
-        let mut entries = Vec::with_capacity(12);
-        if std::env::var("PE_VM_TRACE_COM").is_ok() {
-            for idx in 0..12usize {
-                let base = offset + idx * entry_size;
-                let seg_offset = reader.read_u32(base)?;
-                let seg_length = reader.read_u32(base + 4)?;
-                entries.push(SegEntry {
-                    offset: seg_offset,
-                    length: seg_length,
-                });
+        let entry_size = 16usize;
+        let entry_count = 15usize;
+        let mut entries = Vec::with_capacity(entry_count);
+        let trace = std::env::var("PE_VM_TRACE_COM").is_ok();
+        for idx in 0..entry_count {
+            let base = offset + idx * entry_size;
+            let seg_offset = reader.read_u32(base)?;
+            let seg_length = reader.read_u32(base + 4)?;
+            let res08 = reader.read_u32(base + 8)?;
+            let res0c = reader.read_u32(base + 12)?;
+            entries.push(SegEntry {
+                offset: seg_offset,
+                length: seg_length,
+            });
+            if trace {
                 eprintln!(
-                    "[pe_vm] typelib seg[{idx}] offset=0x{seg_offset:08X} len=0x{seg_length:08X}"
+                    "[pe_vm] typelib seg[{idx}] offset=0x{seg_offset:08X} len=0x{seg_length:08X} res08=0x{res08:08X} res0c=0x{res0c:08X}"
                 );
                 if seg_offset != 0xFFFF_FFFF && seg_length != 0 && seg_length % 16 == 0 {
                     let mut bytes = [0u8; 16];
@@ -37,47 +43,70 @@ impl SegDir {
                     eprintln!("[pe_vm] typelib seg[{idx}] first16={:02X?}", bytes);
                 }
             }
-        } else {
-            for idx in 0..12usize {
-                let base = offset + idx * entry_size;
-                let seg_offset = reader.read_u32(base)?;
-                let seg_length = reader.read_u32(base + 4)?;
-                entries.push(SegEntry {
-                    offset: seg_offset,
-                    length: seg_length,
-                });
-            }
         }
         let typeinfo_tab = entries
             .first()
             .cloned()
             .ok_or(VmError::InvalidConfig("typelib typeinfo seg missing"))?;
-        let typdesc_tab = entries
-            .iter()
-            .find(|entry| {
-                entry.offset != 0xFFFF_FFFF
-                    && entry.length != 0
-                    && entry.length % 8 == 0
-                    && entry.length % 16 != 0
-            })
+        let mut typdesc_tab = entries
+            .get(9)
             .cloned()
-            .or_else(|| entries.get(10).cloned())
             .unwrap_or(SegEntry {
                 offset: 0,
                 length: 0,
             });
-        let guid_tab = entries
-            .iter()
-            .filter(|entry| {
-                entry.offset != 0xFFFF_FFFF
-                    && entry.length != 0
-                    && entry.length % 16 == 0
-                    && !(entry.offset == typeinfo_tab.offset && entry.length == typeinfo_tab.length)
-                    && !(entry.offset == typdesc_tab.offset && entry.length == typdesc_tab.length)
-            })
-            .max_by_key(|entry| entry.length)
+        let mut guid_tab = entries
+            .get(5)
             .cloned()
-            .or_else(|| entries.get(5).cloned())
+            .unwrap_or(SegEntry {
+                offset: 0,
+                length: 0,
+            });
+
+        if guid_tab.offset == 0xFFFF_FFFF || guid_tab.length == 0 {
+            guid_tab = entries
+                .iter()
+                .filter(|entry| {
+                    entry.offset != 0xFFFF_FFFF
+                        && entry.length != 0
+                        && entry.length % 16 == 0
+                        && !(entry.offset == typeinfo_tab.offset
+                            && entry.length == typeinfo_tab.length)
+                        && !(entry.offset == typdesc_tab.offset
+                            && entry.length == typdesc_tab.length)
+                })
+                .max_by_key(|entry| entry.length)
+                .cloned()
+                .unwrap_or(SegEntry {
+                    offset: 0,
+                    length: 0,
+                });
+        }
+        if typdesc_tab.offset == 0xFFFF_FFFF || typdesc_tab.length == 0 {
+            typdesc_tab = entries
+                .iter()
+                .find(|entry| {
+                    entry.offset != 0xFFFF_FFFF
+                        && entry.length != 0
+                        && entry.length % 8 == 0
+                        && entry.length % 16 != 0
+                })
+                .cloned()
+                .unwrap_or(SegEntry {
+                    offset: 0,
+                    length: 0,
+                });
+        }
+        let name_tab = entries
+            .get(7)
+            .cloned()
+            .unwrap_or(SegEntry {
+                offset: 0,
+                length: 0,
+            });
+        let string_tab = entries
+            .get(8)
+            .cloned()
             .unwrap_or(SegEntry {
                 offset: 0,
                 length: 0,
@@ -86,6 +115,8 @@ impl SegDir {
             typeinfo_tab,
             guid_tab,
             typdesc_tab,
+            name_tab,
+            _string_tab: string_tab,
         })
     }
 }

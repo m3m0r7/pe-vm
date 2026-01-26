@@ -3,8 +3,8 @@
 use crate::vm::{Vm, VmError, REG_AL, REG_EAX};
 
 use super::core::{
-    decode_modrm, read_rm32, read_rm8, update_flags_add32, update_flags_add8, write_rm32,
-    write_rm8, ModRm, Prefixes,
+    decode_modrm, read_rm32, read_rm8, update_flags_add32, update_flags_add8, update_flags_inc32,
+    update_flags_inc8, write_rm32, write_rm8, ModRm, Prefixes,
 };
 
 pub(crate) fn add_rm8_r8(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), VmError> {
@@ -135,7 +135,7 @@ pub(crate) fn inc_reg(vm: &mut Vm, cursor: u32, _prefixes: Prefixes) -> Result<(
     let value = vm.reg32(reg);
     let result = value.wrapping_add(1);
     vm.set_reg32(reg, result);
-    update_flags_add32(vm, value, 1, result);
+    update_flags_inc32(vm, value, result);
     vm.set_eip(cursor + 1);
     Ok(())
 }
@@ -144,7 +144,7 @@ pub(crate) fn inc_rm32(vm: &mut Vm, modrm: &ModRm, prefixes: Prefixes) -> Result
     let value = read_rm32(vm, modrm, prefixes.segment_base)?;
     let result = value.wrapping_add(1);
     write_rm32(vm, modrm, prefixes.segment_base, result)?;
-    update_flags_add32(vm, value, 1, result);
+    update_flags_inc32(vm, value, result);
     Ok(())
 }
 
@@ -152,7 +152,7 @@ pub(crate) fn inc_rm8(vm: &mut Vm, modrm: &ModRm, prefixes: Prefixes) -> Result<
     let value = read_rm8(vm, modrm, prefixes.segment_base)?;
     let result = value.wrapping_add(1);
     write_rm8(vm, modrm, prefixes.segment_base, result)?;
-    update_flags_add8(vm, value, 1, result);
+    update_flags_inc8(vm, value, result);
     Ok(())
 }
 
@@ -216,7 +216,8 @@ fn adc8(vm: &mut Vm, a: u8, b: u8) -> u8 {
     let of = ((a ^ result) & (b_with_carry ^ result) & sign) != 0;
     let zf = result == 0;
     let sf = (result & sign) != 0;
-    vm.set_flags(zf, sf, of, cf);
+    let pf = super::core::parity_even(result);
+    vm.set_flags(zf, sf, of, cf, pf);
     result
 }
 
@@ -230,6 +231,7 @@ fn adc32(vm: &mut Vm, a: u32, b: u32) -> u32 {
     let of = ((a ^ result) & (b_with_carry ^ result) & sign) != 0;
     let zf = result == 0;
     let sf = (result & sign) != 0;
-    vm.set_flags(zf, sf, of, cf);
+    let pf = super::core::parity_even(result as u8);
+    vm.set_flags(zf, sf, of, cf, pf);
     result
 }

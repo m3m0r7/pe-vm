@@ -3,6 +3,7 @@
 use crate::vm::Vm;
 
 pub(super) const S_OK: u32 = 0;
+pub(super) const E_FAIL: u32 = 0x8000_4005;
 pub(super) const E_INVALIDARG: u32 = 0x8007_0057;
 pub(super) const E_NOTIMPL: u32 = 0x8000_4001;
 pub(super) const E_NOINTERFACE: u32 = 0x8000_4002;
@@ -15,8 +16,11 @@ pub(super) const VARIANT_SIZE: usize = 16;
 pub(super) const VT_EMPTY: u16 = 0;
 pub(super) const VT_NULL: u16 = 1;
 pub(super) const VT_I4: u16 = 3;
+pub(super) const VT_DISPATCH: u16 = 9;
+pub(super) const VT_BOOL: u16 = 11;
 pub(super) const VT_BSTR: u16 = 8;
 pub(super) const VT_VARIANT: u16 = 12;
+pub(super) const VT_UNKNOWN: u16 = 13;
 pub(super) const VT_I1: u16 = 16;
 pub(super) const VT_UI1: u16 = 17;
 pub(super) const VT_UI4: u16 = 19;
@@ -60,8 +64,10 @@ mod tests {
         assert_eq!(VT_EMPTY, 0);
         assert_eq!(VT_NULL, 1);
         assert_eq!(VT_I4, 3);
+        assert_eq!(VT_DISPATCH, 9);
         assert_eq!(VT_BSTR, 8);
         assert_eq!(VT_VARIANT, 12);
+        assert_eq!(VT_UNKNOWN, 13);
         assert_eq!(VT_I1, 16);
         assert_eq!(VT_UI1, 17);
         assert_eq!(VT_UI4, 19);

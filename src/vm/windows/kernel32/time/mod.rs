@@ -2,7 +2,7 @@
 
 mod filetime;
 mod format;
-mod helpers;
+pub(crate) mod helpers;
 mod perf;
 mod timezone;
 

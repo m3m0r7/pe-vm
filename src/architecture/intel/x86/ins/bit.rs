@@ -22,7 +22,7 @@ pub(crate) fn group_ba(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(
     if modrm.reg != 4 {
         write_rm32(vm, &modrm, prefixes.segment_base, new_value)?;
     }
-    vm.set_flags(vm.zf(), vm.sf(), vm.of(), bit_set);
+    vm.set_flags(vm.zf(), vm.sf(), vm.of(), bit_set, vm.pf());
     vm.set_eip(cursor + 2 + modrm.len as u32 + 1);
     Ok(())
 }

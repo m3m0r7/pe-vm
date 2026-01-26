@@ -2,7 +2,6 @@
 
 use crate::vm::windows::kernel32::DLL_NAME;
 use crate::vm::Vm;
-use crate::vm_args;
 
 const HEAP_HANDLE: u32 = 0x1000;
 
@@ -35,6 +34,30 @@ pub fn register(vm: &mut Vm) {
     vm.register_import_stdcall(DLL_NAME, "HeapSize", crate::vm::stdcall_args(3), heap_size);
     vm.register_import_stdcall(
         DLL_NAME,
+        "HeapQueryInformation",
+        crate::vm::stdcall_args(5),
+        heap_query_information,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "HeapValidate",
+        crate::vm::stdcall_args(3),
+        heap_validate,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "HeapCompact",
+        crate::vm::stdcall_args(2),
+        heap_compact,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "HeapWalk",
+        crate::vm::stdcall_args(2),
+        heap_walk,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
         "HeapDestroy",
         crate::vm::stdcall_args(1),
         heap_destroy,
@@ -44,6 +67,12 @@ pub fn register(vm: &mut Vm) {
         "GlobalAlloc",
         crate::vm::stdcall_args(2),
         global_alloc,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "LocalAlloc",
+        crate::vm::stdcall_args(2),
+        local_alloc,
     );
     vm.register_import_stdcall(
         DLL_NAME,
@@ -146,6 +175,27 @@ fn heap_size(vm: &mut Vm, stack_ptr: u32) -> u32 {
     }
 }
 
+fn heap_query_information(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_heap, _info_class, _info_ptr, _info_len, return_len) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    if return_len != 0 {
+        let _ = vm.write_u32(return_len, 0);
+    }
+    1
+}
+
+fn heap_validate(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    1
+}
+
+fn heap_compact(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0x1000
+}
+
+fn heap_walk(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    1
+}
+
 fn heap_destroy(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     1
 }
@@ -155,8 +205,21 @@ fn global_alloc(vm: &mut Vm, stack_ptr: u32) -> u32 {
     vm.heap_alloc(size)
 }
 
+fn local_alloc(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_flags, size) = vm_args!(vm, stack_ptr; u32, usize);
+    vm.heap_alloc(size)
+}
+
 fn global_free(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    0
+    let (mem,) = vm_args!(_vm, _stack_ptr; u32);
+    if mem == 0 {
+        return 0;
+    }
+    if _vm.heap_free(mem) {
+        0
+    } else {
+        mem
+    }
 }
 
 fn global_lock(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -174,16 +237,32 @@ fn global_handle(vm: &mut Vm, stack_ptr: u32) -> u32 {
 }
 
 fn local_free(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    0
+    let (mem,) = vm_args!(_vm, _stack_ptr; u32);
+    if mem == 0 {
+        return 0;
+    }
+    if _vm.heap_free(mem) {
+        0
+    } else {
+        mem
+    }
 }
 
 fn virtual_alloc(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (_addr, size, _alloc_type, _protect) = vm_args!(vm, stack_ptr; u32, usize, u32, u32);
-    vm.alloc_bytes(&vec![0u8; size], 8).unwrap_or(0)
+    vm.heap_alloc(size)
 }
 
 fn virtual_free(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    1
+    let (addr, _size, _free_type) = vm_args!(_vm, _stack_ptr; u32, usize, u32);
+    if addr == 0 {
+        return 1;
+    }
+    if _vm.heap_free(addr) {
+        1
+    } else {
+        0
+    }
 }
 
 fn virtual_protect(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -218,7 +297,6 @@ fn flush_instruction_cache(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::vm::{Architecture, VmConfig};
-    use crate::vm_set_args;
 
     fn create_test_vm() -> Vm {
         let mut vm = Vm::new(VmConfig::new().architecture(Architecture::X86)).expect("vm");

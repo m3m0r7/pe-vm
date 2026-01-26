@@ -7,7 +7,7 @@ use crate::vm::{Value, Vm, VmError};
 
 use super::helpers::normalize_clsid;
 
-pub(super) fn resolve_inproc_path(
+pub(crate) fn resolve_inproc_path(
     vm: &mut Vm,
     clsid: &str,
 ) -> Result<(String, String, String), VmError> {

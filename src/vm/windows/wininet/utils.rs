@@ -1,41 +1,18 @@
 //! Utility helpers for WinINet stubs.
 
 use crate::vm::Vm;
-
-pub(super) fn read_c_string(vm: &Vm, ptr: u32) -> String {
-    if ptr == 0 {
-        return String::new();
-    }
-    let b0 = vm.read_u8(ptr).unwrap_or(0);
-    let b1 = vm.read_u8(ptr.wrapping_add(1)).unwrap_or(0);
-    let b2 = vm.read_u8(ptr.wrapping_add(2)).unwrap_or(0);
-    let b3 = vm.read_u8(ptr.wrapping_add(3)).unwrap_or(0);
-    let looks_wide = b0 != 0 && b1 == 0 && (b2 != 0 || b3 == 0);
-    if looks_wide {
-        let mut units = Vec::new();
-        let mut cursor = ptr;
-        for _ in 0..0x400 {
-            let unit = vm.read_u16(cursor).unwrap_or(0);
-            if unit == 0 {
-                break;
-            }
-            units.push(unit);
-            cursor = cursor.wrapping_add(2);
-        }
-        let text = String::from_utf16_lossy(&units);
-        if !text.is_empty() {
-            return text;
-        }
-    }
-    vm.read_c_string(ptr).unwrap_or_default()
-}
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 pub(super) fn read_optional_string(vm: &Vm, ptr: u32, len: u32) -> String {
     if ptr == 0 {
         return String::new();
     }
-    if len == 0 || len == 0xFFFF_FFFF {
-        return read_c_string(vm, ptr);
+    if len == 0xFFFF_FFFF {
+        return read_str_arg!(vm, ptr);
+    }
+    if len == 0 {
+        return String::new();
     }
     let mut bytes = Vec::with_capacity(len as usize);
     for offset in 0..len {
@@ -49,10 +26,27 @@ pub(super) fn read_optional_string(vm: &Vm, ptr: u32, len: u32) -> String {
     String::from_utf8_lossy(&bytes).to_string()
 }
 
-pub(super) fn read_optional_bytes(vm: &Vm, ptr: u32, len: usize) -> Vec<u8> {
+pub(super) fn read_optional_bytes(vm: &Vm, ptr: u32, len: u32) -> Vec<u8> {
     if ptr == 0 || len == 0 {
         return Vec::new();
     }
+    if len == u32::MAX {
+        let mut bytes = Vec::new();
+        let mut cursor = ptr;
+        for _ in 0..0x10000 {
+            let value = match vm.read_u8(cursor) {
+                Ok(value) => value,
+                Err(_) => break,
+            };
+            if value == 0 {
+                break;
+            }
+            bytes.push(value);
+            cursor = cursor.wrapping_add(1);
+        }
+        return bytes;
+    }
+    let len = len as usize;
     let mut bytes = Vec::with_capacity(len);
     for offset in 0..len {
         if let Ok(value) = vm.read_u8(ptr.wrapping_add(offset as u32)) {
@@ -76,18 +70,74 @@ pub(super) fn parse_host(host: &str) -> (String, bool) {
     (trimmed.to_string(), secure)
 }
 
-pub(super) fn network_fallback_host(vm: &Vm) -> Option<&str> {
+pub(super) fn network_redirect_host(vm: &Vm) -> Option<&str> {
+    if let Some(host) = env_network_redirect_host() {
+        return Some(host);
+    }
     vm.config()
         .sandbox_config()
-        .and_then(|sandbox| sandbox.network_fallback_host())
+        .and_then(|sandbox| sandbox.network_redirect_host())
 }
 
-pub(super) fn default_host_override() -> Option<String> {
-    std::env::var("PE_VM_WININET_HOST").ok()
+pub(super) fn network_host_override(vm: &Vm, host: &str) -> Option<String> {
+    if let Some(override_host) = env_network_host_override(host) {
+        return Some(override_host.to_string());
+    }
+    vm.config()
+        .sandbox_config()
+        .and_then(|sandbox| sandbox.network_host_override(host))
+        .map(|value| value.to_string())
 }
 
-pub(super) fn default_path_override() -> Option<String> {
-    std::env::var("PE_VM_WININET_PATH").ok()
+fn env_network_redirect_host() -> Option<&'static str> {
+    static REDIRECT: OnceLock<Option<String>> = OnceLock::new();
+    REDIRECT
+        .get_or_init(|| std::env::var("PE_VM_NET_REDIRECT_HOST").ok())
+        .as_deref()
+}
+
+fn env_network_host_override(host: &str) -> Option<&'static str> {
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    static OVERRIDES: OnceLock<HashMap<String, String>> = OnceLock::new();
+    let overrides = OVERRIDES.get_or_init(parse_env_host_overrides);
+    overrides.get(&host).map(String::as_str)
+}
+
+fn parse_env_host_overrides() -> HashMap<String, String> {
+    let mut overrides = HashMap::new();
+    let Ok(raw) = std::env::var("PE_VM_NET_HOSTS") else {
+        return overrides;
+    };
+    let normalized = raw.replace(';', ",");
+    for entry in normalized.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((host, value)) = entry.split_once('=') else {
+            continue;
+        };
+        let host = host.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if host.is_empty() || value.is_empty() {
+            continue;
+        }
+        overrides.insert(host, value.to_string());
+    }
+    overrides
+}
+
+pub(super) fn host_header_value(host: &str, port: u16, secure: bool) -> String {
+    // Include port only when non-default for the chosen scheme.
+    let is_default = (secure && port == 443) || (!secure && port == 80) || port == 0;
+    if is_default {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 pub(super) fn ensure_host_header(headers: &str, host: &str) -> String {
@@ -125,85 +175,56 @@ pub(super) fn ensure_host_header(headers: &str, host: &str) -> String {
     joined
 }
 
-pub(super) fn form_overrides() -> Vec<(String, String)> {
-    let Ok(raw) = std::env::var("PE_VM_WININET_FORM_OVERRIDES") else {
-        return Vec::new();
-    };
-    let mut pairs = Vec::new();
-    for chunk in raw.split('&') {
-        if chunk.is_empty() {
-            continue;
-        }
-        let mut parts = chunk.splitn(2, '=');
-        let key = parts.next().unwrap_or("").trim();
-        let value = parts.next().unwrap_or("").trim();
-        if key.is_empty() {
-            continue;
-        }
-        pairs.push((key.to_string(), value.to_string()));
+pub(super) fn ensure_cookie_header(headers: &str, cookie: &str) -> String {
+    if cookie.is_empty() {
+        return headers.to_string();
     }
-    pairs
-}
-
-pub(super) fn apply_form_overrides(body: &str, overrides: &[(String, String)]) -> (String, bool) {
-    let mut items: Vec<(String, String)> = Vec::new();
-    for pair in body.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let mut parts = pair.splitn(2, '=');
-        let key = parts.next().unwrap_or("").to_string();
-        let value = parts.next().unwrap_or("").to_string();
-        items.push((key, value));
-    }
-    let mut changed = false;
-    for (key, value) in overrides {
-        let mut updated = false;
-        for (existing_key, existing_value) in items.iter_mut() {
-            if existing_key == key {
-                if existing_value.is_empty() {
-                    *existing_value = value.clone();
-                    changed = true;
-                }
-                updated = true;
-                break;
-            }
-        }
-        if !updated {
-            items.push((key.clone(), value.clone()));
-            changed = true;
-        }
-    }
-    let mut out = String::new();
-    for (idx, (key, value)) in items.iter().enumerate() {
-        if idx > 0 {
-            out.push('&');
-        }
-        out.push_str(key);
-        out.push('=');
-        out.push_str(value);
-    }
-    (out, changed)
-}
-
-pub(super) fn ensure_content_length(headers: &str, len: usize) -> String {
     let mut out_lines = Vec::new();
-    let mut length_set = false;
+    let mut cookie_set = false;
     for line in headers.split('\n') {
         let trimmed = line.trim_end_matches('\r');
-        if trimmed.to_ascii_lowercase().starts_with("content-length:") {
-            if !length_set {
-                out_lines.push(format!("Content-Length: {len}"));
-                length_set = true;
-            }
+        if trimmed.to_ascii_lowercase().starts_with("cookie:") {
+            out_lines.push(trimmed.to_string());
+            cookie_set = true;
             continue;
         }
         if !trimmed.is_empty() {
             out_lines.push(trimmed.to_string());
         }
     }
-    if !length_set {
-        out_lines.push(format!("Content-Length: {len}"));
+    if !cookie_set {
+        out_lines.push(format!("Cookie: {cookie}"));
+    }
+    let mut joined = out_lines.join("\r\n");
+    if !joined.is_empty() {
+        joined.push_str("\r\n");
+    }
+    joined
+}
+
+pub(super) fn sanitize_headers(headers: &str) -> String {
+    let mut out_lines = Vec::new();
+    for line in headers.split('\n') {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !trimmed
+            .chars()
+            .all(|ch| ch == '\t' || (ch as u32) >= 0x20 && (ch as u32) <= 0x7E)
+        {
+            continue;
+        }
+        let Some((name, _value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+        {
+            continue;
+        }
+        out_lines.push(trimmed.to_string());
     }
     let mut joined = out_lines.join("\r\n");
     if !joined.is_empty() {

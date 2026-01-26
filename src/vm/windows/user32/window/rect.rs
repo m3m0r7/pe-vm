@@ -1,7 +1,5 @@
-use crate::define_stub_fn;
 use crate::vm::windows::user32::DLL_NAME;
 use crate::vm::Vm;
-use crate::vm_args;
 
 use super::helpers::write_rect;
 
@@ -96,7 +94,6 @@ mod tests {
     use super::*;
     use crate::settings::BypassSettings;
     use crate::vm::{Architecture, VmConfig};
-    use crate::vm_set_args;
 
     fn create_test_vm() -> Vm {
         let mut bypass = BypassSettings::new();

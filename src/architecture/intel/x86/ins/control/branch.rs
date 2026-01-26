@@ -28,7 +28,7 @@ pub(crate) fn jcc_rel8(vm: &mut Vm, cursor: u32, _prefixes: Prefixes) -> Result<
                         vm.reg8(REG_AL)
                     );
                 }
-                vm.set_flags(true, false, false, false);
+                vm.set_flags(true, false, false, false, vm.pf());
                 vm.set_eip((next as i32).wrapping_add(rel) as u32);
                 return Ok(());
             }
@@ -43,7 +43,7 @@ pub(crate) fn jcc_rel8(vm: &mut Vm, cursor: u32, _prefixes: Prefixes) -> Result<
                 vm.memset(dst, value, count as usize)?;
                 vm.set_reg32(REG_EDI, dst.wrapping_add(count));
                 vm.set_reg32(REG_EDX, 0);
-                vm.set_flags(true, false, false, false);
+                vm.set_flags(true, false, false, false, vm.pf());
                 vm.set_eip((next as i32).wrapping_add(rel) as u32);
                 return Ok(());
             }
@@ -119,8 +119,8 @@ fn condition(vm: &Vm, opcode: u8) -> Option<bool> {
         0x77 | 0x87 => Some(!vm.cf() && !vm.zf()),
         0x78 | 0x88 => Some(vm.sf()),
         0x79 | 0x89 => Some(!vm.sf()),
-        0x7A | 0x8A => Some(false),
-        0x7B | 0x8B => Some(true),
+        0x7A | 0x8A => Some(vm.pf()),
+        0x7B | 0x8B => Some(!vm.pf()),
         0x7C | 0x8C => Some(vm.sf() != vm.of()),
         0x7D | 0x8D => Some(vm.sf() == vm.of()),
         0x7E | 0x8E => Some(vm.zf() || (vm.sf() != vm.of())),

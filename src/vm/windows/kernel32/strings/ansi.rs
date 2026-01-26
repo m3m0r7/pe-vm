@@ -1,5 +1,4 @@
 use crate::vm::Vm;
-use crate::vm_args;
 
 use super::helpers::{compare_strings, read_bytes, read_string_arg};
 
@@ -47,7 +46,17 @@ fn lstrlen_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     if ptr == 0 {
         return 0;
     }
-    read_bytes(vm, ptr, -1).len() as u32
+    let ret_addr = vm.read_u32(stack_ptr).unwrap_or(0);
+    let bytes = read_bytes(vm, ptr, -1);
+    if std::env::var("PE_VM_TRACE_STRLEN").is_ok() {
+        let raw = read_raw_bytes(vm, ptr, 32);
+        eprintln!(
+            "[pe_vm] lstrlenA ptr=0x{ptr:08X} len={} text={:?} raw={raw} ret=0x{ret_addr:08X}",
+            bytes.len(),
+            render_bytes(&bytes)
+        );
+    }
+    bytes.len() as u32
 }
 
 fn lstrcpy_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -56,7 +65,8 @@ fn lstrcpy_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
         return dest;
     }
     let text = read_bytes(vm, src, -1);
-    if std::env::var("PE_VM_TRACE").is_ok() {
+    let trace_str = std::env::var("PE_VM_TRACE_STR").is_ok();
+    if std::env::var("PE_VM_TRACE").is_ok() || trace_str {
         let raw = read_raw_bytes(vm, src, 32);
         eprintln!(
             "[pe_vm] lstrcpyA dest=0x{dest:08X} src=0x{src:08X} text={:?} raw={raw}",
@@ -74,7 +84,8 @@ fn lstrcat_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     }
     let mut dest_text = read_bytes(vm, dest, -1);
     let src_text = read_bytes(vm, src, -1);
-    if std::env::var("PE_VM_TRACE").is_ok() {
+    let trace_str = std::env::var("PE_VM_TRACE_STR").is_ok();
+    if std::env::var("PE_VM_TRACE").is_ok() || trace_str {
         let dest_raw = read_raw_bytes(vm, dest, 32);
         let src_raw = read_raw_bytes(vm, src, 32);
         eprintln!(
@@ -84,7 +95,7 @@ fn lstrcat_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
         );
     }
     dest_text.extend_from_slice(&src_text);
-    if std::env::var("PE_VM_TRACE").is_ok() {
+    if std::env::var("PE_VM_TRACE").is_ok() || trace_str {
         eprintln!(
             "[pe_vm] lstrcatA dest=0x{dest:08X} result_text={:?}",
             render_bytes(&dest_text)
@@ -95,15 +106,40 @@ fn lstrcat_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
 }
 
 fn lstrcmp_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let left_ptr = vm.read_u32(stack_ptr + 4).unwrap_or(0);
+    let right_ptr = vm.read_u32(stack_ptr + 8).unwrap_or(0);
     let left = read_string_arg(vm, stack_ptr + 4);
     let right = read_string_arg(vm, stack_ptr + 8);
-    compare_strings(&left, &right) as u32
+    let result = compare_strings(&left, &right) as u32;
+    if std::env::var("PE_VM_TRACE_STR").is_ok() {
+        let ret_addr = vm.read_u32(stack_ptr).unwrap_or(0);
+        let left_raw = if left_ptr == 0 {
+            String::new()
+        } else {
+            read_raw_bytes(vm, left_ptr, 32)
+        };
+        let right_raw = if right_ptr == 0 {
+            String::new()
+        } else {
+            read_raw_bytes(vm, right_ptr, 32)
+        };
+        eprintln!(
+            "[pe_vm] lstrcmpA left_ptr=0x{left_ptr:08X} right_ptr=0x{right_ptr:08X} left={left:?} right={right:?} left_raw={left_raw} right_raw={right_raw} result={result} ret=0x{ret_addr:08X}"
+        );
+    }
+    result
 }
 
 fn lstrcmpi_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let left = read_string_arg(vm, stack_ptr + 4).to_ascii_lowercase();
     let right = read_string_arg(vm, stack_ptr + 8).to_ascii_lowercase();
-    compare_strings(&left, &right) as u32
+    let result = compare_strings(&left, &right) as u32;
+    if std::env::var("PE_VM_TRACE_STR").is_ok() {
+        eprintln!(
+            "[pe_vm] lstrcmpiA left={left:?} right={right:?} result={result}"
+        );
+    }
+    result
 }
 
 fn lstrcpyn_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -117,13 +153,15 @@ fn lstrcpyn_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     }
     bytes.push(0);
     let _ = vm.write_bytes(dest, &bytes);
-    if std::env::var("PE_VM_TRACE").is_ok() {
+    let trace_str = std::env::var("PE_VM_TRACE_STR").is_ok();
+    if std::env::var("PE_VM_TRACE").is_ok() || trace_str {
         let src_raw = read_raw_bytes(vm, src, 32);
         let rendered = render_bytes(&bytes[..bytes.len().saturating_sub(1)]);
         eprintln!(
             "[pe_vm] lstrcpynA dest=0x{dest:08X} src=0x{src:08X} count={count} text={rendered:?} src_raw={src_raw}"
         );
     }
+    update_atl_string_len(vm, dest, bytes.len().saturating_sub(1));
     dest
 }
 
@@ -143,17 +181,104 @@ fn write_c_bytes(vm: &mut Vm, dest: u32, bytes: &[u8]) {
     let mut out = bytes.to_vec();
     out.push(0);
     let _ = vm.write_bytes(dest, &out);
+    update_atl_string_len(vm, dest, bytes.len());
 }
 
 fn render_bytes(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).to_string()
 }
 
+fn is_heap_addr(vm: &Vm, addr: u32) -> bool {
+    if addr < vm.base {
+        return false;
+    }
+    let offset = addr - vm.base;
+    let heap_start = vm.heap_start as u32;
+    let heap_end = vm.heap_end as u32;
+    offset >= heap_start && offset < heap_end
+}
+
+fn update_atl_string_len(vm: &mut Vm, data_ptr: u32, len: usize) {
+    if data_ptr < 12 || !is_heap_addr(vm, data_ptr) {
+        return;
+    }
+    if update_atl_string_len_atl(vm, data_ptr, len) {
+        return;
+    }
+    update_atl_string_len_mfc(vm, data_ptr, len);
+}
+
+fn update_atl_string_len_atl(vm: &mut Vm, data_ptr: u32, len: usize) -> bool {
+    if data_ptr < 16 {
+        return false;
+    }
+    let header_ptr = data_ptr.wrapping_sub(16);
+    if !is_heap_addr(vm, header_ptr) {
+        return false;
+    }
+    let mgr_ptr = vm.read_u32(header_ptr).unwrap_or(0);
+    let alloc_len = vm.read_u32(header_ptr.wrapping_add(8)).unwrap_or(0);
+    let refs = vm.read_u32(header_ptr.wrapping_add(12)).unwrap_or(0) as i32;
+
+    let mgr_matches = vm
+        .atl_string_mgr
+        .map(|mgr| mgr.object == mgr_ptr)
+        .unwrap_or(false);
+    let mgr_in_vm = mgr_ptr != 0 && vm.contains_addr(mgr_ptr);
+    let alloc_ok = alloc_len > 0 && alloc_len <= 0x0010_0000 && (len as u32) <= alloc_len;
+    let refs_ok = refs == -1 || (0..=0x7FFF).contains(&refs);
+    let end_ok = vm.contains_addr(data_ptr.wrapping_add(alloc_len).wrapping_add(1));
+
+    if !(mgr_matches || (mgr_in_vm && alloc_ok && refs_ok && end_ok)) {
+        return false;
+    }
+
+    let new_len = (len as u32).min(alloc_len);
+    let _ = vm.write_u32(header_ptr.wrapping_add(4), new_len);
+    if std::env::var("PE_VM_TRACE_ATL").is_ok() {
+        eprintln!(
+            "[pe_vm] ATL CString len update data=0x{data_ptr:08X} header=0x{header_ptr:08X} len={len} alloc={alloc_len} mgr=0x{mgr_ptr:08X} refs={refs}"
+        );
+    }
+    true
+}
+
+fn update_atl_string_len_mfc(vm: &mut Vm, data_ptr: u32, len: usize) {
+    if data_ptr < 12 || !is_heap_addr(vm, data_ptr) {
+        return;
+    }
+    let header_ptr = data_ptr.wrapping_sub(12);
+    if !is_heap_addr(vm, header_ptr) {
+        return;
+    }
+    let refs = vm.read_u32(header_ptr).unwrap_or(0) as i32;
+    let current_len = vm.read_u32(header_ptr.wrapping_add(4)).unwrap_or(0);
+    let alloc_len = vm.read_u32(header_ptr.wrapping_add(8)).unwrap_or(0);
+
+    let alloc_ok = alloc_len > 0
+        && alloc_len <= 0x0010_0000
+        && (len as u32) <= alloc_len
+        && current_len <= alloc_len;
+    let refs_ok = refs == -1 || (0..=0x7FFF).contains(&refs);
+    let end_ok = vm.contains_addr(data_ptr.wrapping_add(alloc_len).wrapping_add(1));
+
+    if !(alloc_ok && refs_ok && end_ok) {
+        return;
+    }
+
+    let new_len = (len as u32).min(alloc_len);
+    let _ = vm.write_u32(header_ptr.wrapping_add(4), new_len);
+    if std::env::var("PE_VM_TRACE_ATL").is_ok() {
+        eprintln!(
+            "[pe_vm] MFC CString len update data=0x{data_ptr:08X} header=0x{header_ptr:08X} len={len} alloc={alloc_len} refs={refs}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::vm::{Architecture, VmConfig};
-    use crate::vm_set_args;
 
     fn create_test_vm() -> Vm {
         let mut vm = Vm::new(VmConfig::new().architecture(Architecture::X86)).expect("vm");
@@ -214,7 +339,7 @@ mod tests {
         vm_set_args!(vm, stack; dest, src);
         let result = lstrcpy_a(&mut vm, stack);
         assert_eq!(result, dest);
-        assert_eq!(vm.read_c_string(dest).unwrap(), "Hello");
+        assert_eq!(read_wide_or_utf16le_str!(&vm, dest), "Hello");
     }
 
     #[test]
@@ -238,7 +363,7 @@ mod tests {
         vm_set_args!(vm, stack; dest, src);
         let result = lstrcat_a(&mut vm, stack);
         assert_eq!(result, dest);
-        assert_eq!(vm.read_c_string(dest).unwrap(), "HelloWorld");
+        assert_eq!(read_wide_or_utf16le_str!(&vm, dest), "HelloWorld");
     }
 
     #[test]
@@ -303,7 +428,7 @@ mod tests {
         vm_set_args!(vm, stack; dest, src, 6u32);
         let result = lstrcpyn_a(&mut vm, stack);
         assert_eq!(result, dest);
-        assert_eq!(vm.read_c_string(dest).unwrap(), "Hello");
+        assert_eq!(read_wide_or_utf16le_str!(&vm, dest), "Hello");
     }
 
     #[test]
@@ -316,6 +441,6 @@ mod tests {
         vm_set_args!(vm, stack; dest, src, 10u32);
         let result = lstrcpyn_a(&mut vm, stack);
         assert_eq!(result, dest);
-        assert_eq!(vm.read_c_string(dest).unwrap(), "Hi");
+        assert_eq!(read_wide_or_utf16le_str!(&vm, dest), "Hi");
     }
 }

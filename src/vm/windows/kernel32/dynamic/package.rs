@@ -1,5 +1,4 @@
 use crate::vm::Vm;
-use crate::vm_args;
 
 const APPMODEL_ERROR_NO_PACKAGE: u32 = 15_700;
 

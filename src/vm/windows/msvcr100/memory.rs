@@ -1,31 +1,260 @@
 //! Memory management stubs for MSVCR100.dll.
 
 use crate::vm::Vm;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 const DLL: &str = "MSVCR100.dll";
 
+#[derive(Clone, Copy)]
+struct AlignedAlloc {
+    base: u32,
+    size: usize,
+}
+
+fn aligned_allocs() -> &'static Mutex<HashMap<u32, AlignedAlloc>> {
+    static STORE: OnceLock<Mutex<HashMap<u32, AlignedAlloc>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    if align <= 1 {
+        return value;
+    }
+    let rem = value % align;
+    if rem == 0 {
+        value
+    } else {
+        value + (align - rem)
+    }
+}
+
+fn aligned_alloc_internal(vm: &mut Vm, size: usize, alignment: usize, offset: usize) -> u32 {
+    if size == 0 {
+        return 0;
+    }
+    let align = alignment.max(1);
+    let total = match size
+        .checked_add(align)
+        .and_then(|value| value.checked_add(offset))
+    {
+        Some(value) => value,
+        None => return 0,
+    };
+    let base = vm.heap_alloc(total);
+    if base == 0 {
+        return 0;
+    }
+    let base_addr = base as usize;
+    let aligned = align_up(base_addr + offset, align);
+    let ptr = aligned.saturating_sub(offset) as u32;
+    let mut map = aligned_allocs().lock().expect("aligned allocs");
+    map.insert(ptr, AlignedAlloc { base, size });
+    ptr
+}
+
+fn aligned_free_internal(vm: &mut Vm, ptr: u32) {
+    if ptr == 0 {
+        return;
+    }
+    let base = aligned_allocs()
+        .lock()
+        .expect("aligned allocs")
+        .remove(&ptr)
+        .map(|entry| entry.base)
+        .unwrap_or(ptr);
+    let _ = vm.heap_free(base);
+}
+
+fn aligned_size_internal(vm: &Vm, ptr: u32) -> usize {
+    if ptr == 0 {
+        return 0;
+    }
+    if let Some(entry) = aligned_allocs().lock().expect("aligned allocs").get(&ptr) {
+        return entry.size;
+    }
+    vm.heap_size(ptr).unwrap_or(0)
+}
+
+fn aligned_realloc_internal(
+    vm: &mut Vm,
+    ptr: u32,
+    size: usize,
+    alignment: usize,
+    offset: usize,
+) -> u32 {
+    if ptr == 0 {
+        return aligned_alloc_internal(vm, size, alignment, offset);
+    }
+    if size == 0 {
+        aligned_free_internal(vm, ptr);
+        return 0;
+    }
+    let old_size = aligned_size_internal(vm, ptr);
+    let new_ptr = aligned_alloc_internal(vm, size, alignment, offset);
+    if new_ptr == 0 {
+        return 0;
+    }
+    let copy_len = old_size.min(size);
+    for idx in 0..copy_len {
+        if let Ok(value) = vm.read_u8(ptr.wrapping_add(idx as u32)) {
+            let _ = vm.write_u8(new_ptr.wrapping_add(idx as u32), value);
+        }
+    }
+    aligned_free_internal(vm, ptr);
+    new_ptr
+}
+
 // Memory allocation
-define_stub_fn!(DLL, malloc_impl, 0);
-define_stub_fn!(DLL, calloc_impl, 0);
-define_stub_fn!(DLL, realloc_impl, 0);
-define_stub_fn!(DLL, free_impl, 0);
-define_stub_fn!(DLL, aligned_malloc, 0);
-define_stub_fn!(DLL, aligned_realloc, 0);
-define_stub_fn!(DLL, aligned_recalloc, 0);
-define_stub_fn!(DLL, aligned_free, 0);
-define_stub_fn!(DLL, aligned_msize, 0);
-define_stub_fn!(DLL, aligned_offset_malloc, 0);
-define_stub_fn!(DLL, aligned_offset_realloc, 0);
-define_stub_fn!(DLL, aligned_offset_recalloc, 0);
-define_stub_fn!(DLL, msize, 0);
-define_stub_fn!(DLL, expand, 0);
-define_stub_fn!(DLL, heapchk, 0);
-define_stub_fn!(DLL, heapmin, 0);
-define_stub_fn!(DLL, heapset, 0);
-define_stub_fn!(DLL, heapwalk, 0);
-define_stub_fn!(DLL, heapadd, 0);
-define_stub_fn!(DLL, heapused, 0);
-define_stub_fn!(DLL, recalloc, 0);
+fn malloc_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (size,) = vm_args!(vm, stack_ptr; u32);
+    if size == 0 {
+        return 0;
+    }
+    vm.heap_alloc(size as usize)
+}
+
+fn calloc_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (count, size) = vm_args!(vm, stack_ptr; u32, u32);
+    let total = match (count as usize).checked_mul(size as usize) {
+        Some(value) => value,
+        None => return 0,
+    };
+    if total == 0 {
+        return 0;
+    }
+    vm.heap_alloc(total)
+}
+
+fn calloc_crt_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    calloc_impl(vm, stack_ptr)
+}
+
+fn realloc_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (ptr, size) = vm_args!(vm, stack_ptr; u32, u32);
+    if size == 0 {
+        if ptr != 0 {
+            let _ = vm.heap_free(ptr);
+        }
+        return 0;
+    }
+    vm.heap_realloc(ptr, size as usize)
+}
+
+fn free_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (ptr,) = vm_args!(vm, stack_ptr; u32);
+    if ptr != 0 {
+        let _ = vm.heap_free(ptr);
+    }
+    0
+}
+
+fn aligned_malloc(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (size, alignment) = vm_args!(vm, stack_ptr; u32, u32);
+    aligned_alloc_internal(vm, size as usize, alignment as usize, 0)
+}
+
+fn aligned_realloc(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (ptr, size, alignment) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    aligned_realloc_internal(vm, ptr, size as usize, alignment as usize, 0)
+}
+
+fn aligned_recalloc(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (ptr, count, size, alignment) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    let total = match (count as usize).checked_mul(size as usize) {
+        Some(value) => value,
+        None => return 0,
+    };
+    aligned_realloc_internal(vm, ptr, total, alignment as usize, 0)
+}
+
+fn aligned_free(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (ptr,) = vm_args!(vm, stack_ptr; u32);
+    aligned_free_internal(vm, ptr);
+    0
+}
+
+fn aligned_msize(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (ptr, _alignment, _offset) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    aligned_size_internal(vm, ptr) as u32
+}
+
+fn aligned_offset_malloc(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (size, alignment, offset) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    aligned_alloc_internal(vm, size as usize, alignment as usize, offset as usize)
+}
+
+fn aligned_offset_realloc(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (ptr, size, alignment, offset) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    aligned_realloc_internal(vm, ptr, size as usize, alignment as usize, offset as usize)
+}
+
+fn aligned_offset_recalloc(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (ptr, count, size, alignment, offset) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    let total = match (count as usize).checked_mul(size as usize) {
+        Some(value) => value,
+        None => return 0,
+    };
+    aligned_realloc_internal(vm, ptr, total, alignment as usize, offset as usize)
+}
+
+fn msize(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (ptr,) = vm_args!(vm, stack_ptr; u32);
+    vm.heap_size(ptr).unwrap_or(0) as u32
+}
+
+fn expand(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (ptr, size) = vm_args!(vm, stack_ptr; u32, u32);
+    if ptr == 0 {
+        return 0;
+    }
+    let old_size = vm.heap_size(ptr).unwrap_or(0);
+    if size as usize <= old_size {
+        return ptr;
+    }
+    0
+}
+
+fn heapchk(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0
+}
+
+fn heapmin(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0
+}
+
+fn heapset(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0
+}
+
+fn heapwalk(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0
+}
+
+fn heapadd(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0
+}
+
+fn heapused(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0
+}
+
+fn recalloc(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (ptr, count, size) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    let total = match (count as usize).checked_mul(size as usize) {
+        Some(value) => value,
+        None => return 0,
+    };
+    if total == 0 {
+        if ptr != 0 {
+            let _ = vm.heap_free(ptr);
+        }
+        return 0;
+    }
+    vm.heap_realloc(ptr, total)
+}
+
 define_stub_fn!(DLL, query_new_handler, 0);
 define_stub_fn!(DLL, query_new_mode, 0);
 define_stub_fn!(DLL, set_new_handler, 0);
@@ -49,30 +278,149 @@ define_stub_fn!(DLL, crt_is_valid_heap_pointer, 0);
 define_stub_fn!(DLL, crt_is_valid_pointer, 0);
 define_stub_fn!(DLL, crt_check_memory, 0);
 define_stub_fn!(DLL, crt_dump_memory_leaks, 0);
-define_stub_fn!(DLL, get_heap_handle, 0);
+
+fn get_heap_handle(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    1
+}
+
 define_stub_fn!(DLL, sbh_heap_init, 0);
-define_stub_fn!(DLL, new_operator, 0);
-define_stub_fn!(DLL, new_operator_debug, 0);
-define_stub_fn!(DLL, delete_operator, 0);
-define_stub_fn!(DLL, new_array_operator, 0);
-define_stub_fn!(DLL, new_array_operator_debug, 0);
-define_stub_fn!(DLL, delete_array_operator, 0);
-define_stub_fn!(DLL, nh_malloc, 0);
-define_stub_fn!(DLL, nh_malloc_dbg, 0);
-define_stub_fn!(DLL, heap_alloc, 0);
-define_stub_fn!(DLL, heap_realloc, 0);
-define_stub_fn!(DLL, heap_free, 0);
-define_stub_fn!(DLL, locked_malloc, 0);
-define_stub_fn!(DLL, locked_free, 0);
+
+fn new_operator(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (size,) = vm_args!(vm, stack_ptr; u32);
+    if size == 0 {
+        return 0;
+    }
+    vm.heap_alloc(size as usize)
+}
+
+fn new_operator_debug(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (size, _block, _file, _line) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    if size == 0 {
+        return 0;
+    }
+    vm.heap_alloc(size as usize)
+}
+
+fn delete_operator(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (ptr,) = vm_args!(vm, stack_ptr; u32);
+    if ptr != 0 {
+        let _ = vm.heap_free(ptr);
+    }
+    0
+}
+
+fn new_array_operator(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    new_operator(vm, stack_ptr)
+}
+
+fn new_array_operator_debug(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    new_operator_debug(vm, stack_ptr)
+}
+
+fn delete_array_operator(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    delete_operator(vm, stack_ptr)
+}
+
+fn nh_malloc(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (size, _flag) = vm_args!(vm, stack_ptr; u32, u32);
+    if size == 0 {
+        return 0;
+    }
+    vm.heap_alloc(size as usize)
+}
+
+fn nh_malloc_dbg(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (size, _flag, _block, _file, _line) = vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    if size == 0 {
+        return 0;
+    }
+    vm.heap_alloc(size as usize)
+}
+
+fn heap_alloc(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (size,) = vm_args!(vm, stack_ptr; u32);
+    if size == 0 {
+        return 0;
+    }
+    vm.heap_alloc(size as usize)
+}
+
+fn heap_realloc(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (ptr, size) = vm_args!(vm, stack_ptr; u32, u32);
+    if size == 0 {
+        if ptr != 0 {
+            let _ = vm.heap_free(ptr);
+        }
+        return 0;
+    }
+    vm.heap_realloc(ptr, size as usize)
+}
+
+fn heap_free(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (ptr,) = vm_args!(vm, stack_ptr; u32);
+    if ptr != 0 {
+        let _ = vm.heap_free(ptr);
+    }
+    0
+}
+
+fn locked_malloc(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    malloc_impl(vm, stack_ptr)
+}
+
+fn locked_free(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    free_impl(vm, stack_ptr)
+}
+
 define_stub_fn!(DLL, purecall, 0);
-define_stub_fn!(DLL, onexit, 0);
-define_stub_fn!(DLL, initterm, 0);
-define_stub_fn!(DLL, initterm_e, 0);
+
+fn onexit(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_func,) = vm_args!(vm, stack_ptr; u32);
+    0
+}
+
+fn initterm(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (begin, end) = vm_args!(vm, stack_ptr; u32, u32);
+    if begin == 0 || end == 0 || begin >= end {
+        return 0;
+    }
+    let mut ptr = begin;
+    while ptr < end {
+        let func = vm.read_u32(ptr).unwrap_or(0);
+        if func != 0 {
+            let _ = vm.execute_at_with_stack(func, &[]);
+        }
+        ptr = ptr.wrapping_add(4);
+    }
+    0
+}
+
+fn initterm_e(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (begin, end) = vm_args!(vm, stack_ptr; u32, u32);
+    if begin == 0 || end == 0 || begin >= end {
+        return 0;
+    }
+    let mut ptr = begin;
+    while ptr < end {
+        let func = vm.read_u32(ptr).unwrap_or(0);
+        if func != 0 {
+            match vm.execute_at_with_stack(func, &[]) {
+                Ok(rc) if rc != 0 => return rc,
+                Err(_) => return 1,
+                _ => {}
+            }
+        }
+        ptr = ptr.wrapping_add(4);
+    }
+    0
+}
 
 pub fn register(vm: &mut Vm) {
     // Standard C memory functions
     vm.register_import(DLL, "malloc", malloc_impl);
+    vm.register_import(DLL, "_malloc_crt", malloc_impl);
     vm.register_import(DLL, "calloc", calloc_impl);
+    vm.register_import(DLL, "_calloc_crt", calloc_crt_impl);
     vm.register_import(DLL, "realloc", realloc_impl);
     vm.register_import(DLL, "free", free_impl);
 

@@ -19,10 +19,22 @@ impl Vm {
     }
 
     pub(crate) fn env_value(&self, key: &str) -> Option<&str> {
-        self.env.get(key).map(|value| value.as_str())
+        if let Some(value) = self.env.get(key) {
+            return Some(value.as_str());
+        }
+        if !matches!(self.config.os_value(), Os::Windows) {
+            return None;
+        }
+        let needle = key.to_ascii_lowercase();
+        for (name, value) in &self.env {
+            if name.to_ascii_lowercase() == needle {
+                return Some(value.as_str());
+            }
+        }
+        None
     }
 
-    pub(crate) fn set_env_entry(&mut self, key: String, value: Option<String>) {
+    pub fn set_env_entry(&mut self, key: String, value: Option<String>) {
         match value {
             Some(value) => {
                 self.env.insert(key, value);

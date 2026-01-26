@@ -1,5 +1,4 @@
 use crate::vm::{Os, Vm};
-use crate::vm_args;
 
 /// Windows code page identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,10 +154,9 @@ fn get_cp_info(vm: &mut Vm, stack_ptr: u32) -> u32 {
 }
 
 pub(crate) fn resolve_code_page(vm: &Vm, code_page: u32) -> u32 {
-    if code_page == 0 {
-        default_ansi_codepage(vm)
-    } else {
-        code_page
+    match code_page {
+        0..=3 => default_ansi_codepage(vm),
+        _ => code_page,
     }
 }
 
@@ -173,7 +171,6 @@ fn default_ansi_codepage(vm: &Vm) -> u32 {
 mod tests {
     use super::*;
     use crate::vm::{Architecture, VmConfig};
-    use crate::vm_set_args;
 
     fn create_test_vm() -> Vm {
         let mut vm = Vm::new(VmConfig::new().architecture(Architecture::X86)).expect("vm");

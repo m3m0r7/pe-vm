@@ -2,7 +2,6 @@
 
 pub const DLL_NAME: &str = "COMDLG32.dll";
 
-use crate::define_stub_fn;
 use crate::vm::Vm;
 
 define_stub_fn!(DLL_NAME, get_open_file_name_a, 0);

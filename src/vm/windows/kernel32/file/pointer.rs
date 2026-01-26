@@ -1,7 +1,7 @@
 use crate::vm::Vm;
-use crate::vm_args;
 
 use super::constants::{ERROR_INVALID_HANDLE, INVALID_HANDLE_VALUE};
+use crate::vm::windows::kernel32::time::helpers::read_filetime;
 
 pub(super) fn register(vm: &mut Vm) {
     vm.register_import_stdcall(
@@ -27,6 +27,18 @@ pub(super) fn register(vm: &mut Vm) {
         "SetFileTime",
         crate::vm::stdcall_args(4),
         set_file_time,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
+        "LockFileEx",
+        crate::vm::stdcall_args(6),
+        lock_file_ex,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
+        "UnlockFileEx",
+        crate::vm::stdcall_args(5),
+        unlock_file_ex,
     );
 }
 
@@ -74,5 +86,50 @@ fn set_file_pointer_ex(vm: &mut Vm, stack_ptr: u32) -> u32 {
 }
 
 fn set_file_time(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (handle, creation_ptr, access_ptr, write_ptr) =
+        vm_args!(_vm, _stack_ptr; u32, u32, u32, u32);
+    let Some(file) = _vm.file_handles.get(&handle).cloned() else {
+        _vm.set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let path = file.path;
+    let mut times = _vm.file_times.get(&path).copied().unwrap_or_else(|| {
+        let now = crate::vm::windows::kernel32::time::helpers::filetime_now();
+        crate::vm::state::FileTimes {
+            creation: now,
+            access: now,
+            write: now,
+        }
+    });
+    if creation_ptr != 0 {
+        times.creation = read_filetime(_vm, creation_ptr);
+    }
+    if access_ptr != 0 {
+        times.access = read_filetime(_vm, access_ptr);
+    }
+    if write_ptr != 0 {
+        times.write = read_filetime(_vm, write_ptr);
+    }
+    _vm.file_times.insert(path, times);
+    if std::env::var("PE_VM_TRACE").is_ok() || std::env::var("PE_VM_TRACE_FILE").is_ok() {
+        eprintln!(
+            "[pe_vm] SetFileTime: handle=0x{handle:08X} creation=0x{:016X} access=0x{:016X} write=0x{:016X}",
+            times.creation,
+            times.access,
+            times.write
+        );
+    }
+    1
+}
+
+fn lock_file_ex(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (_handle, _flags, _reserved, _low, _high, _overlapped) =
+        vm_args!(_vm, _stack_ptr; u32, u32, u32, u32, u32, u32);
+    1
+}
+
+fn unlock_file_ex(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (_handle, _reserved, _low, _high, _overlapped) =
+        vm_args!(_vm, _stack_ptr; u32, u32, u32, u32, u32);
     1
 }

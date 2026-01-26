@@ -68,14 +68,14 @@ fn build_directory_dll() -> Vec<u8> {
 
     // File header.
     let file_off = pe_off + 4;
-    write_u16(&mut image, file_off + 0, 0x14C); // Machine x86
+    write_u16(&mut image, file_off, 0x14C); // Machine x86
     write_u16(&mut image, file_off + 2, 4); // NumberOfSections
     write_u16(&mut image, file_off + 16, 0xE0); // SizeOfOptionalHeader
     write_u16(&mut image, file_off + 18, 0x210E); // Characteristics (DLL)
 
     // Optional header (PE32).
     let opt_off = file_off + 20;
-    write_u16(&mut image, opt_off + 0x00, 0x10B);
+    write_u16(&mut image, opt_off, 0x10B);
     write_u32(&mut image, opt_off + 0x04, TEXT_RAW_SIZE); // SizeOfCode
     write_u32(
         &mut image,
@@ -176,7 +176,7 @@ fn build_directory_dll() -> Vec<u8> {
     write_bytes(&mut image, rdata.raw(exc_off), b"EXCEPTION-TEST");
 
     // Debug directory entry.
-    write_u32(&mut image, rdata.raw(debug_off) + 0, 0);
+    write_u32(&mut image, rdata.raw(debug_off), 0);
     write_u32(&mut image, rdata.raw(debug_off) + 4, 0x11223344);
     write_u16(&mut image, rdata.raw(debug_off) + 8, 1);
     write_u16(&mut image, rdata.raw(debug_off) + 10, 0);
@@ -198,7 +198,7 @@ fn build_directory_dll() -> Vec<u8> {
     let tls_raw_va = IMAGE_BASE + rdata.rva(tls_raw_off);
     let tls_index_va = IMAGE_BASE + rdata.rva(tls_index_off);
     let tls_callbacks_va = IMAGE_BASE + rdata.rva(tls_callbacks_off);
-    write_u32(&mut image, rdata.raw(tls_off) + 0, tls_raw_va);
+    write_u32(&mut image, rdata.raw(tls_off), tls_raw_va);
     write_u32(&mut image, rdata.raw(tls_off) + 4, tls_raw_va + 8);
     write_u32(&mut image, rdata.raw(tls_off) + 8, tls_index_va);
     write_u32(&mut image, rdata.raw(tls_off) + 12, tls_callbacks_va);
@@ -213,7 +213,7 @@ fn build_directory_dll() -> Vec<u8> {
     write_bytes(&mut image, rdata.raw(tls_raw_off), b"TLS-DATA");
 
     // Load config directory.
-    write_u32(&mut image, rdata.raw(load_config_off) + 0, 0x40);
+    write_u32(&mut image, rdata.raw(load_config_off), 0x40);
     write_u32(&mut image, rdata.raw(load_config_off) + 4, 0xAABBCCDD);
     write_u16(&mut image, rdata.raw(load_config_off) + 8, 2);
     write_u16(&mut image, rdata.raw(load_config_off) + 10, 1);
@@ -230,7 +230,7 @@ fn build_directory_dll() -> Vec<u8> {
     let bound_forward_name = b"fwd.dll\0";
     let bound_module_off = bound_str_off - bound_off;
     let bound_forward_off = bound_module_off + bound_module_name.len();
-    write_u32(&mut image, rdata.raw(bound_off) + 0, 0x01020304);
+    write_u32(&mut image, rdata.raw(bound_off), 0x01020304);
     write_u16(
         &mut image,
         rdata.raw(bound_off) + 4,
@@ -256,7 +256,7 @@ fn build_directory_dll() -> Vec<u8> {
     write_u32(&mut image, rdata.raw(iat_off) + 4, 0);
 
     // Delay import directory.
-    write_u32(&mut image, rdata.raw(delay_off) + 0, 1);
+    write_u32(&mut image, rdata.raw(delay_off), 1);
     write_u32(
         &mut image,
         rdata.raw(delay_off) + 4,
@@ -293,7 +293,7 @@ fn build_directory_dll() -> Vec<u8> {
     write_bytes(&mut image, rdata.raw(delay_dll_name_off), b"delay.dll\0");
 
     // CLR directory.
-    write_u32(&mut image, rdata.raw(clr_off) + 0, 0x48);
+    write_u32(&mut image, rdata.raw(clr_off), 0x48);
     write_u16(&mut image, rdata.raw(clr_off) + 4, 2);
     write_u16(&mut image, rdata.raw(clr_off) + 6, 5);
     write_u32(&mut image, rdata.raw(clr_off) + 8, rdata.rva(metadata_off));
@@ -334,7 +334,7 @@ fn build_directory_dll() -> Vec<u8> {
 
     // Relocation section.
     let reloc_raw = RELOC_RAW as usize;
-    write_u32(&mut image, reloc_raw + 0, TEXT_RVA);
+    write_u32(&mut image, reloc_raw, TEXT_RVA);
     write_u32(&mut image, reloc_raw + 4, 12);
     write_u16(&mut image, reloc_raw + 8, (3u16 << 12) | 0x10);
     write_u16(&mut image, reloc_raw + 10, 0);
@@ -435,6 +435,7 @@ fn parse_all_directories() {
     assert!(security.data.starts_with(b"SECURITY"));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_section(
     image: &mut [u8],
     offset: usize,
