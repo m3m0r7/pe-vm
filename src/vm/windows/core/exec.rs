@@ -1,10 +1,12 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use flate2::read::{DeflateDecoder, ZlibDecoder};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction};
 
+use crate::architecture::intel::x86::{DecodedPrefixes, SegmentOverride};
 use crate::pe::PeFile;
 
 use crate::vm::*;
@@ -118,138 +120,21 @@ impl Vm {
                 steps = steps.wrapping_add(1);
                 continue;
             }
-            if let Some(trace_eip) = trace_eip_target() {
-                if self.regs.eip == trace_eip {
-                    let already_hit = TRACE_EIP_ONCE_HIT.swap(true, Ordering::SeqCst);
-                    if !trace_eip_once_enabled() || !already_hit {
-                        eprintln!(
-                            "[pe_vm] trace_eip hit eip=0x{:08X} eax=0x{:08X} ecx=0x{:08X} edx=0x{:08X} ebx=0x{:08X} esp=0x{:08X} ebp=0x{:08X} esi=0x{:08X} edi=0x{:08X} cf={} pf={} zf={} sf={} of={} df={}",
-                            self.regs.eip,
-                            self.regs.eax,
-                            self.regs.ecx,
-                            self.regs.edx,
-                            self.regs.ebx,
-                            self.regs.esp,
-                            self.regs.ebp,
-                            self.regs.esi,
-                            self.regs.edi,
-                            self.flags.cf,
-                            self.flags.pf,
-                            self.flags.zf,
-                            self.flags.sf,
-                            self.flags.of,
-                            self.flags.df
-                        );
-                        if std::env::var("PE_VM_TRACE_EIP_STACK").is_ok() {
-                            let mut ebp_line = format!("[pe_vm] trace_eip ebp@0x{:08X}", self.regs.ebp);
-                            for idx in 0..8 {
-                                let addr = self.regs.ebp.wrapping_add((idx * 4) as u32);
-                                let value = self.read_u32(addr).unwrap_or(0);
-                                ebp_line.push_str(&format!(" +0x{:02X}=0x{value:08X}", idx * 4));
-                            }
-                            eprintln!("{ebp_line}");
-                            let mut esp_line = format!("[pe_vm] trace_eip esp@0x{:08X}", self.regs.esp);
-                            for idx in 0..8 {
-                                let addr = self.regs.esp.wrapping_add((idx * 4) as u32);
-                                let value = self.read_u32(addr).unwrap_or(0);
-                                esp_line.push_str(&format!(" +0x{:02X}=0x{value:08X}", idx * 4));
-                            }
-                            eprintln!("{esp_line}");
-                        }
-                        if std::env::var("PE_VM_TRACE_EIP_ZSTREAM").is_ok() {
-                            let stream_ptr = self.read_u32(self.regs.esp.wrapping_add(4)).unwrap_or(0);
-                            if stream_ptr != 0 {
-                                let mut line = format!("[pe_vm] trace_eip z_stream@0x{stream_ptr:08X}");
-                                for idx in 0..14 {
-                                    let addr = stream_ptr.wrapping_add((idx * 4) as u32);
-                                    let value = self.read_u32(addr).unwrap_or(0);
-                                    line.push_str(&format!(" +0x{:02X}=0x{value:08X}", idx * 4));
-                                }
-                                eprintln!("{line}");
-                            }
-                        }
-                        if std::env::var("PE_VM_TRACE_EIP_BYTES").is_ok() {
-                            let len = parse_env_usize("PE_VM_TRACE_EIP_BYTES_LEN")
-                                .unwrap_or(16)
-                                .min(256);
-                            let mut line = String::from("[pe_vm] trace_eip inst=");
-                            for idx in 0..len {
-                                if idx > 0 {
-                                    line.push(' ');
-                                }
-                                let addr = self.regs.eip.wrapping_add(idx as u32);
-                                let byte = if addr >= self.base {
-                                    let offset = (addr - self.base) as usize;
-                                    self.memory.get(offset).copied().unwrap_or(0)
-                                } else {
-                                    0
-                                };
-                                line.push_str(&format!("{byte:02X}"));
-                            }
-                            eprintln!("{line}");
-                        }
-                    }
-                }
+            if block_cache_try_execute(
+                self,
+                &mut steps,
+                &mut thread_tick,
+                &mut hot,
+                &mut fast_hotspot,
+                limit,
+            )? {
+                continue;
             }
-            if limit != 0 && steps > limit {
-                if std::env::var("PE_VM_TRACE").is_ok()
-                    || std::env::var("PE_VM_TRACE_LIMIT").is_ok()
-                {
-                    let eip = self.regs.eip;
-                    let start = eip.wrapping_sub(8);
-                    let mut bytes = [0u8; 40];
-                    for (idx, slot) in bytes.iter_mut().enumerate() {
-                        *slot = self.read_u8(start.wrapping_add(idx as u32)).unwrap_or(0);
-                    }
-                    let hex = bytes
-                        .iter()
-                        .map(|value| format!("{value:02X}"))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    eprintln!(
-                        "[pe_vm] execution limit at eip=0x{eip:08X} eax=0x{:08X} ecx=0x{:08X} edx=0x{:08X} edi=0x{:08X} bytes@0x{start:08X}={hex}",
-                        self.regs.eax,
-                        self.regs.ecx,
-                        self.regs.edx,
-                        self.regs.edi
-                    );
-                }
-                hot.report(self, "limit");
-                return Err(VmError::ExecutionLimit);
-            }
+            trace_eip_if_needed(self);
+            check_execution_limit(self, steps, limit, &mut hot)?;
             let executor = self.executor;
             if let Err(err) = executor.step(self) {
-                if std::env::var("PE_VM_TRACE_UNSUPPORTED").is_ok() {
-                    let eip = self.regs.eip;
-                    let start = eip.wrapping_sub(8);
-                    let mut bytes = [0u8; 32];
-                    for (idx, slot) in bytes.iter_mut().enumerate() {
-                        *slot = self.read_u8(start.wrapping_add(idx as u32)).unwrap_or(0);
-                    }
-                    let hex = bytes
-                        .iter()
-                        .map(|value| format!("{value:02X}"))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    eprintln!(
-                        "[pe_vm] step error at eip=0x{eip:08X} err={err:?} bytes@0x{start:08X}={hex}"
-                    );
-                    if matches!(err, VmError::MemoryOutOfRange) {
-                        eprintln!(
-                            "[pe_vm] step regs eax=0x{:08X} ecx=0x{:08X} edx=0x{:08X} ebx=0x{:08X} esp=0x{:08X} ebp=0x{:08X} esi=0x{:08X} edi=0x{:08X}",
-                            self.regs.eax,
-                            self.regs.ecx,
-                            self.regs.edx,
-                            self.regs.ebx,
-                            self.regs.esp,
-                            self.regs.ebp,
-                            self.regs.esi,
-                            self.regs.edi
-                        );
-                    }
-                }
-                hot.report(self, "error");
-                return Err(err);
+                return Err(handle_step_error(self, err, &mut hot));
             }
             steps += 1;
             if !self.pending_threads.is_empty() {
@@ -6492,6 +6377,766 @@ impl HotTracker {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum BlockBackend {
+    Decoded,
+    Step,
+}
+
+#[derive(Clone, Copy)]
+struct BlockOp {
+    eip: u32,
+    cursor: u32,
+    opcode: u8,
+    len: u8,
+    prefixes: DecodedPrefixes,
+}
+
+struct Block {
+    entry: u32,
+    end: u32,
+    ops: Vec<BlockOp>,
+    direct_target: Option<u32>,
+    fallthrough: u32,
+    conditional: bool,
+    is_call: bool,
+}
+
+struct BlockCache {
+    enabled: bool,
+    backend: BlockBackend,
+    max_blocks: usize,
+    max_insns: usize,
+    max_bytes: usize,
+    chain_limit: usize,
+    trace: bool,
+    prefetch: bool,
+    prefetch_data: bool,
+    prescan: bool,
+    prescan_max_bytes: usize,
+    blocks: HashMap<u32, Arc<Block>>,
+    order: VecDeque<u32>,
+    exec_ranges: Vec<(u32, u32)>,
+    module_count: usize,
+    memory_len: usize,
+    prescan_done: bool,
+}
+
+fn block_cache_registry() -> &'static Mutex<HashMap<usize, BlockCache>> {
+    static BLOCK_CACHE: OnceLock<Mutex<HashMap<usize, BlockCache>>> = OnceLock::new();
+    BLOCK_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn block_cache_key(vm: &Vm) -> usize {
+    vm as *const Vm as usize
+}
+
+impl BlockCache {
+    fn new(vm: &Vm) -> Self {
+        let enabled = env_flag_default("PE_VM_BLOCK_CACHE", true);
+        let backend = match std::env::var("PE_VM_BLOCK_BACKEND")
+            .ok()
+            .unwrap_or_else(|| "decoded".to_string())
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "step" | "legacy" => BlockBackend::Step,
+            _ => BlockBackend::Decoded,
+        };
+        let max_blocks = parse_env_usize("PE_VM_BLOCK_CACHE_MAX")
+            .unwrap_or(4096)
+            .max(128);
+        let max_insns = parse_env_usize("PE_VM_BLOCK_MAX_INSNS")
+            .unwrap_or(64)
+            .max(4);
+        let max_bytes = parse_env_usize("PE_VM_BLOCK_MAX_BYTES")
+            .unwrap_or(256)
+            .max(16);
+        let chain_limit = parse_env_usize("PE_VM_BLOCK_CHAIN_LIMIT")
+            .unwrap_or(50_000)
+            .max(1);
+        let trace = std::env::var("PE_VM_TRACE_BLOCK").is_ok();
+        let prefetch = env_flag_default("PE_VM_BLOCK_PREFETCH", true);
+        let prefetch_data = std::env::var("PE_VM_BLOCK_PREFETCH_DATA").is_ok();
+        let prescan = env_flag_default("PE_VM_BLOCK_PRESCAN", true);
+        let prescan_max_bytes =
+            parse_env_usize("PE_VM_BLOCK_PRESCAN_MAX_BYTES").unwrap_or(32 * 1024 * 1024);
+        let mut cache = Self {
+            enabled,
+            backend,
+            max_blocks,
+            max_insns,
+            max_bytes,
+            chain_limit,
+            trace,
+            prefetch,
+            prefetch_data,
+            prescan,
+            prescan_max_bytes,
+            blocks: HashMap::new(),
+            order: VecDeque::new(),
+            exec_ranges: Vec::new(),
+            module_count: 0,
+            memory_len: 0,
+            prescan_done: false,
+        };
+        cache.refresh_exec_ranges(vm);
+        cache
+    }
+
+    fn refresh_exec_ranges(&mut self, vm: &Vm) {
+        const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+        if self.module_count == vm.modules.len() && self.memory_len == vm.memory.len() {
+            return;
+        }
+        self.module_count = vm.modules.len();
+        self.memory_len = vm.memory.len();
+        self.exec_ranges.clear();
+        for module in &vm.modules {
+            let module_base = module.base;
+            let module_size = if module.size == 0 {
+                vm.memory.len().saturating_sub((module_base - vm.base) as usize) as u32
+            } else {
+                module.size
+            };
+            let module_end = module_base.wrapping_add(module_size);
+            for section in &module.pe.sections {
+                if (section.characteristics & IMAGE_SCN_MEM_EXECUTE) == 0 {
+                    continue;
+                }
+                let start = module_base.wrapping_add(section.virtual_address);
+                let size = section.virtual_size.max(section.raw_size);
+                let end = start.wrapping_add(size);
+                if start < module_end && start < end {
+                    self.exec_ranges.push((start, end.min(module_end)));
+                }
+            }
+        }
+        self.prescan_done = false;
+    }
+
+    fn is_exec_range(&mut self, vm: &Vm, addr: u32, len: usize) -> bool {
+        if !self.enabled || len == 0 {
+            return false;
+        }
+        self.refresh_exec_ranges(vm);
+        let end = addr.wrapping_add(len as u32);
+        self.exec_ranges.iter().any(|(start, stop)| {
+            let range_end = *stop;
+            addr < range_end && end > *start
+        })
+    }
+
+    fn invalidate_range(&mut self, addr: u32, len: usize) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        let end = addr.wrapping_add(len as u32);
+        let mut removed = 0usize;
+        let mut keys = Vec::new();
+        for (entry, block) in &self.blocks {
+            if block.entry < end && block.end > addr {
+                keys.push(*entry);
+            }
+        }
+        for entry in keys {
+            if self.blocks.remove(&entry).is_some() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.order.retain(|entry| self.blocks.contains_key(entry));
+        }
+        removed
+    }
+
+    fn get_block(&mut self, vm: &Vm, entry: u32) -> Option<Arc<Block>> {
+        if let Some(block) = self.blocks.get(&entry) {
+            return Some(block.clone());
+        }
+        if !self.is_exec_range(vm, entry, 1) {
+            return None;
+        }
+        let block = build_block(vm, entry, self.max_insns, self.max_bytes)?;
+        let arc = Arc::new(block);
+        self.insert_block(arc.clone());
+        if self.prefetch {
+            self.prefetch_targets(vm, &arc);
+        }
+        Some(arc)
+    }
+
+    fn insert_block(&mut self, block: Arc<Block>) {
+        let entry = block.entry;
+        if self.blocks.contains_key(&entry) {
+            return;
+        }
+        self.blocks.insert(entry, block);
+        self.order.push_back(entry);
+        if self.blocks.len() > self.max_blocks {
+            if let Some(evict) = self.order.pop_front() {
+                self.blocks.remove(&evict);
+            }
+        }
+    }
+
+    fn prefetch_targets(&mut self, vm: &Vm, block: &Block) {
+        let mut targets = Vec::new();
+        if let Some(target) = block.direct_target {
+            targets.push(target);
+        }
+        if block.conditional || block.is_call {
+            targets.push(block.fallthrough);
+        }
+        for target in targets {
+            if target == block.entry {
+                continue;
+            }
+            if self.blocks.contains_key(&target) {
+                continue;
+            }
+            if let Some(prefetch) = build_block(vm, target, self.max_insns, self.max_bytes) {
+                self.insert_block(Arc::new(prefetch));
+            }
+            if self.prefetch_data {
+                prefetch_bytes(vm, target, 64);
+            }
+        }
+    }
+
+    fn prescan(&mut self, vm: &Vm) {
+        if !self.enabled || !self.prescan || self.prescan_done {
+            return;
+        }
+        self.refresh_exec_ranges(vm);
+        let total_exec: usize = self
+            .exec_ranges
+            .iter()
+            .map(|(start, end)| end.wrapping_sub(*start) as usize)
+            .sum();
+        if total_exec > self.prescan_max_bytes {
+            if self.trace {
+                eprintln!(
+                    "[pe_vm] block prescan skipped total_exec={} max_bytes={}",
+                    total_exec, self.prescan_max_bytes
+                );
+            }
+            self.prescan_done = true;
+            return;
+        }
+        let mut targets = HashSet::new();
+        for (start, end) in &self.exec_ranges {
+            if *end <= *start {
+                continue;
+            }
+            if *start < vm.base {
+                continue;
+            }
+            let offset = (*start - vm.base) as usize;
+            let end_offset = (*end - vm.base) as usize;
+            if offset >= vm.memory.len() {
+                continue;
+            }
+            let slice_end = end_offset.min(vm.memory.len());
+            if slice_end <= offset {
+                continue;
+            }
+            let bytes = &vm.memory[offset..slice_end];
+            let mut decoder = Decoder::with_ip(32, bytes, *start as u64, DecoderOptions::NONE);
+            while decoder.can_decode() {
+                let inst = decoder.decode();
+                if inst.len() == 0 {
+                    break;
+                }
+                if let Some(target) = direct_branch_target(&inst) {
+                    targets.insert(target);
+                }
+            }
+        }
+        let target_count = targets.len();
+        let mut added = 0usize;
+        for target in targets {
+            if self.blocks.contains_key(&target) {
+                continue;
+            }
+            if let Some(block) = build_block(vm, target, self.max_insns, self.max_bytes) {
+                self.insert_block(Arc::new(block));
+                added += 1;
+            }
+        }
+        if self.trace {
+            eprintln!(
+                "[pe_vm] block prescan targets={} cached={} ranges={}",
+                target_count,
+                added,
+                self.exec_ranges.len()
+            );
+        }
+        self.prescan_done = true;
+    }
+}
+
+fn build_block(vm: &Vm, entry: u32, max_insns: usize, max_bytes: usize) -> Option<Block> {
+    if !vm.contains_addr(entry) {
+        return None;
+    }
+    let offset = (entry - vm.base) as usize;
+    if offset >= vm.memory.len() {
+        return None;
+    }
+    let max_bytes = max_bytes.min(vm.memory.len().saturating_sub(offset));
+    if max_bytes == 0 {
+        return None;
+    }
+    let bytes = &vm.memory[offset..offset + max_bytes];
+    let mut decoder = Decoder::with_ip(32, bytes, entry as u64, DecoderOptions::NONE);
+    let mut ops = Vec::new();
+    let mut total_len = 0usize;
+    let mut direct_target = None;
+    let mut conditional = false;
+    let mut is_call = false;
+    while decoder.can_decode() {
+        if ops.len() >= max_insns || total_len >= max_bytes {
+            break;
+        }
+        let inst = decoder.decode();
+        let len = inst.len();
+        if len == 0 {
+            break;
+        }
+        let eip = inst.ip() as u32;
+        let (cursor, prefixes) = decode_prefix_bits(vm, eip).ok()?;
+        let opcode = vm.read_u8(cursor).ok()?;
+        ops.push(BlockOp {
+            eip,
+            cursor,
+            opcode,
+            len: len as u8,
+            prefixes,
+        });
+        total_len = total_len.saturating_add(len);
+        match inst.flow_control() {
+            FlowControl::Next => {}
+            FlowControl::Call => {
+                direct_target = direct_branch_target(&inst);
+                is_call = true;
+                break;
+            }
+            FlowControl::UnconditionalBranch => {
+                direct_target = direct_branch_target(&inst);
+                break;
+            }
+            FlowControl::ConditionalBranch => {
+                direct_target = direct_branch_target(&inst);
+                conditional = true;
+                break;
+            }
+            FlowControl::IndirectBranch | FlowControl::IndirectCall => {
+                break;
+            }
+            FlowControl::Return => {
+                break;
+            }
+            FlowControl::Interrupt => {
+                break;
+            }
+            FlowControl::XbeginXabortXend => {
+                break;
+            }
+            FlowControl::Exception => {
+                break;
+            }
+        }
+    }
+    if ops.is_empty() {
+        return None;
+    }
+    let end = entry.wrapping_add(total_len as u32);
+    let fallthrough = end;
+    Some(Block {
+        entry,
+        end,
+        ops,
+        direct_target,
+        fallthrough,
+        conditional,
+        is_call,
+    })
+}
+
+fn decode_prefix_bits(vm: &Vm, addr: u32) -> Result<(u32, DecodedPrefixes), VmError> {
+    let mut cursor = addr;
+    let mut prefixes = DecodedPrefixes {
+        segment: SegmentOverride::None,
+        operand_size_16: false,
+        rep: false,
+        repne: false,
+    };
+    loop {
+        let byte = vm.read_u8(cursor)?;
+        match byte {
+            0xF0 | 0xF2 | 0xF3 => {
+                if byte == 0xF2 {
+                    prefixes.repne = true;
+                    prefixes.rep = false;
+                } else if byte == 0xF3 {
+                    prefixes.rep = true;
+                    prefixes.repne = false;
+                }
+                cursor = cursor.wrapping_add(1);
+            }
+            0x64 => {
+                prefixes.segment = SegmentOverride::Fs;
+                cursor = cursor.wrapping_add(1);
+            }
+            0x65 => {
+                prefixes.segment = SegmentOverride::Gs;
+                cursor = cursor.wrapping_add(1);
+            }
+            0x66 => {
+                prefixes.operand_size_16 = true;
+                cursor = cursor.wrapping_add(1);
+            }
+            _ => break,
+        }
+    }
+    Ok((cursor, prefixes))
+}
+
+fn direct_branch_target(inst: &Instruction) -> Option<u32> {
+    if inst.is_jmp_short_or_near() || inst.is_call_near() || inst.is_jcc_short_or_near() {
+        Some(inst.near_branch_target() as u32)
+    } else {
+        None
+    }
+}
+
+fn prefetch_bytes(vm: &Vm, addr: u32, len: usize) {
+    if len == 0 || !vm.contains_addr(addr) {
+        return;
+    }
+    let offset = (addr - vm.base) as usize;
+    if offset >= vm.memory.len() {
+        return;
+    }
+    let end = offset.saturating_add(len).min(vm.memory.len());
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = end;
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        let mut pos = offset;
+        while pos < end {
+            let ptr = vm.memory.as_ptr().wrapping_add(pos) as *const i8;
+            _mm_prefetch(ptr, _MM_HINT_T0);
+            pos = pos.saturating_add(64);
+        }
+    }
+}
+
+fn block_cache_try_execute(
+    vm: &mut Vm,
+    steps: &mut u64,
+    thread_tick: &mut u64,
+    hot: &mut HotTracker,
+    fast_hotspot: &mut FastHotspot,
+    limit: u64,
+) -> Result<bool, VmError> {
+    let entry = vm.regs.eip;
+    let key = block_cache_key(vm);
+    let mut cache_guard = block_cache_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cache = cache_guard.entry(key).or_insert_with(|| BlockCache::new(vm));
+    if !cache.enabled {
+        return Ok(false);
+    }
+    cache.prescan(vm);
+    let backend = cache.backend;
+    let chain_limit = cache.chain_limit;
+    let block = cache.get_block(vm, entry);
+    drop(cache_guard);
+    let Some(block) = block else {
+        return Ok(false);
+    };
+    let mut executed_any = false;
+    let mut chain_steps = 0usize;
+    let mut next_eip = entry;
+    let mut skip_first_sample = true;
+    loop {
+        let block = if next_eip == block.entry && skip_first_sample {
+            Some(block.clone())
+        } else {
+            let mut guard = block_cache_registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let cache = match guard.get_mut(&key) {
+                Some(cache) => cache,
+                None => return Ok(executed_any),
+            };
+            let fetched = cache.get_block(vm, next_eip);
+            drop(guard);
+            fetched
+        };
+        let Some(block) = block else {
+            break;
+        };
+        let executed = execute_block(
+            vm,
+            &block,
+            steps,
+            thread_tick,
+            hot,
+            fast_hotspot,
+            limit,
+            skip_first_sample,
+            backend,
+        )?;
+        if executed == 0 {
+            let mut guard = block_cache_registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cache) = guard.get_mut(&key) {
+                cache.blocks.remove(&block.entry);
+            }
+            break;
+        }
+        executed_any = true;
+        chain_steps = chain_steps.saturating_add(executed);
+        if chain_steps >= chain_limit {
+            break;
+        }
+        if vm.regs.eip == 0 {
+            break;
+        }
+        next_eip = vm.regs.eip;
+        skip_first_sample = false;
+    }
+    Ok(executed_any)
+}
+
+fn execute_block(
+    vm: &mut Vm,
+    block: &Block,
+    steps: &mut u64,
+    thread_tick: &mut u64,
+    hot: &mut HotTracker,
+    fast_hotspot: &mut FastHotspot,
+    limit: u64,
+    skip_first_sample: bool,
+    backend: BlockBackend,
+) -> Result<usize, VmError> {
+    let mut executed = 0usize;
+    for (idx, op) in block.ops.iter().enumerate() {
+        if vm.regs.eip != op.eip {
+            break;
+        }
+        if !(skip_first_sample && idx == 0) {
+            hot.sample(vm, *steps);
+            hot.report_if_due(vm, *steps);
+            fast_hotspot.observe(vm, *steps);
+        }
+        trace_eip_if_needed(vm);
+        check_execution_limit(vm, *steps, limit, hot)?;
+        let executor = vm.executor;
+        let result = match backend {
+            BlockBackend::Step => executor.step(vm),
+            BlockBackend::Decoded => executor.execute_decoded(vm, op.cursor, op.opcode, op.prefixes),
+        };
+        if let Err(err) = result {
+            return Err(handle_step_error(vm, err, hot));
+        }
+        *steps = steps.wrapping_add(1);
+        executed += 1;
+        if !vm.pending_threads.is_empty() {
+            *thread_tick = thread_tick.wrapping_add(1);
+            if *thread_tick >= 10_000 {
+                *thread_tick = 0;
+                let _ = vm.run_pending_threads();
+            }
+        }
+        if idx + 1 < block.ops.len() {
+            let expected = op.eip.wrapping_add(op.len as u32);
+            if vm.regs.eip != expected {
+                break;
+            }
+        }
+    }
+    Ok(executed)
+}
+
+pub(crate) fn block_cache_invalidate_range(vm: &Vm, addr: u32, len: usize) {
+    let key = block_cache_key(vm);
+    let mut guard = block_cache_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(cache) = guard.get_mut(&key) else {
+        return;
+    };
+    if !cache.is_exec_range(vm, addr, len) {
+        return;
+    }
+    let removed = cache.invalidate_range(addr, len);
+    if removed > 0 && cache.trace {
+        eprintln!(
+            "[pe_vm] block invalidate addr=0x{addr:08X} len={len} removed={removed}"
+        );
+    }
+}
+
+pub(crate) fn block_cache_on_module_load(vm: &Vm) {
+    let key = block_cache_key(vm);
+    let mut guard = block_cache_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cache) = guard.get_mut(&key) {
+        cache.refresh_exec_ranges(vm);
+    }
+}
+
+fn trace_eip_if_needed(vm: &Vm) {
+    if let Some(trace_eip) = trace_eip_target() {
+        if vm.regs.eip == trace_eip {
+            let already_hit = TRACE_EIP_ONCE_HIT.swap(true, Ordering::SeqCst);
+            if !trace_eip_once_enabled() || !already_hit {
+                eprintln!(
+                    "[pe_vm] trace_eip hit eip=0x{:08X} eax=0x{:08X} ecx=0x{:08X} edx=0x{:08X} ebx=0x{:08X} esp=0x{:08X} ebp=0x{:08X} esi=0x{:08X} edi=0x{:08X} cf={} pf={} zf={} sf={} of={} df={}",
+                    vm.regs.eip,
+                    vm.regs.eax,
+                    vm.regs.ecx,
+                    vm.regs.edx,
+                    vm.regs.ebx,
+                    vm.regs.esp,
+                    vm.regs.ebp,
+                    vm.regs.esi,
+                    vm.regs.edi,
+                    vm.flags.cf,
+                    vm.flags.pf,
+                    vm.flags.zf,
+                    vm.flags.sf,
+                    vm.flags.of,
+                    vm.flags.df
+                );
+                if std::env::var("PE_VM_TRACE_EIP_STACK").is_ok() {
+                    let mut ebp_line = format!("[pe_vm] trace_eip ebp@0x{:08X}", vm.regs.ebp);
+                    for idx in 0..8 {
+                        let addr = vm.regs.ebp.wrapping_add((idx * 4) as u32);
+                        let value = vm.read_u32(addr).unwrap_or(0);
+                        ebp_line.push_str(&format!(" +0x{:02X}=0x{value:08X}", idx * 4));
+                    }
+                    eprintln!("{ebp_line}");
+                    let mut esp_line = format!("[pe_vm] trace_eip esp@0x{:08X}", vm.regs.esp);
+                    for idx in 0..8 {
+                        let addr = vm.regs.esp.wrapping_add((idx * 4) as u32);
+                        let value = vm.read_u32(addr).unwrap_or(0);
+                        esp_line.push_str(&format!(" +0x{:02X}=0x{value:08X}", idx * 4));
+                    }
+                    eprintln!("{esp_line}");
+                }
+                if std::env::var("PE_VM_TRACE_EIP_ZSTREAM").is_ok() {
+                    let stream_ptr = vm.read_u32(vm.regs.esp.wrapping_add(4)).unwrap_or(0);
+                    if stream_ptr != 0 {
+                        let mut line = format!("[pe_vm] trace_eip z_stream@0x{stream_ptr:08X}");
+                        for idx in 0..14 {
+                            let addr = stream_ptr.wrapping_add((idx * 4) as u32);
+                            let value = vm.read_u32(addr).unwrap_or(0);
+                            line.push_str(&format!(" +0x{:02X}=0x{value:08X}", idx * 4));
+                        }
+                        eprintln!("{line}");
+                    }
+                }
+                if std::env::var("PE_VM_TRACE_EIP_BYTES").is_ok() {
+                    let len = parse_env_usize("PE_VM_TRACE_EIP_BYTES_LEN")
+                        .unwrap_or(16)
+                        .min(256);
+                    let mut line = String::from("[pe_vm] trace_eip inst=");
+                    for idx in 0..len {
+                        if idx > 0 {
+                            line.push(' ');
+                        }
+                        let addr = vm.regs.eip.wrapping_add(idx as u32);
+                        let byte = if addr >= vm.base {
+                            let offset = (addr - vm.base) as usize;
+                            vm.memory.get(offset).copied().unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        line.push_str(&format!("{byte:02X}"));
+                    }
+                    eprintln!("{line}");
+                }
+            }
+        }
+    }
+}
+
+fn check_execution_limit(
+    vm: &Vm,
+    steps: u64,
+    limit: u64,
+    hot: &mut HotTracker,
+) -> Result<(), VmError> {
+    if limit != 0 && steps > limit {
+        if std::env::var("PE_VM_TRACE").is_ok() || std::env::var("PE_VM_TRACE_LIMIT").is_ok() {
+            let eip = vm.regs.eip;
+            let start = eip.wrapping_sub(8);
+            let mut bytes = [0u8; 40];
+            for (idx, slot) in bytes.iter_mut().enumerate() {
+                *slot = vm.read_u8(start.wrapping_add(idx as u32)).unwrap_or(0);
+            }
+            let hex = bytes
+                .iter()
+                .map(|value| format!("{value:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            eprintln!(
+                "[pe_vm] execution limit at eip=0x{eip:08X} eax=0x{:08X} ecx=0x{:08X} edx=0x{:08X} edi=0x{:08X} bytes@0x{start:08X}={hex}",
+                vm.regs.eax,
+                vm.regs.ecx,
+                vm.regs.edx,
+                vm.regs.edi
+            );
+        }
+        hot.report(vm, "limit");
+        return Err(VmError::ExecutionLimit);
+    }
+    Ok(())
+}
+
+fn handle_step_error(vm: &Vm, err: VmError, hot: &mut HotTracker) -> VmError {
+    if std::env::var("PE_VM_TRACE_UNSUPPORTED").is_ok() {
+        let eip = vm.regs.eip;
+        let start = eip.wrapping_sub(8);
+        let mut bytes = [0u8; 32];
+        for (idx, slot) in bytes.iter_mut().enumerate() {
+            *slot = vm.read_u8(start.wrapping_add(idx as u32)).unwrap_or(0);
+        }
+        let hex = bytes
+            .iter()
+            .map(|value| format!("{value:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!(
+            "[pe_vm] step error at eip=0x{eip:08X} err={err:?} bytes@0x{start:08X}={hex}"
+        );
+        if matches!(err, VmError::MemoryOutOfRange) {
+            eprintln!(
+                "[pe_vm] step regs eax=0x{:08X} ecx=0x{:08X} edx=0x{:08X} ebx=0x{:08X} esp=0x{:08X} ebp=0x{:08X} esi=0x{:08X} edi=0x{:08X}",
+                vm.regs.eax,
+                vm.regs.ecx,
+                vm.regs.edx,
+                vm.regs.ebx,
+                vm.regs.esp,
+                vm.regs.ebp,
+                vm.regs.esi,
+                vm.regs.edi
+            );
+        }
+    }
+    hot.report(vm, "error");
+    err
+}
+
 fn env_flag_default(name: &str, default: bool) -> bool {
     match std::env::var(name) {
         Ok(value) => {
@@ -6752,4 +7397,225 @@ fn parse_trace_eip(value: &str) -> Option<u32> {
         return Some(parsed);
     }
     u32::from_str_radix(trimmed, 16).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pe::{
+        DataDirectory, DosHeader, FileHeader, OptionalHeader32, PeDirectories, PeFile,
+        SectionHeader,
+    };
+    use crate::vm::state::LoadedModule;
+    use crate::vm::{Architecture, Vm, VmConfig};
+    use std::sync::Arc;
+
+    const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+
+    fn dummy_pe(base: u32, size: u32) -> PeFile {
+        let dos_header = DosHeader {
+            e_magic: 0,
+            e_cblp: 0,
+            e_cp: 0,
+            e_crlc: 0,
+            e_cparhdr: 0,
+            e_minalloc: 0,
+            e_maxalloc: 0,
+            e_ss: 0,
+            e_sp: 0,
+            e_csum: 0,
+            e_ip: 0,
+            e_cs: 0,
+            e_lfarlc: 0,
+            e_ovno: 0,
+            e_res: [0; 4],
+            e_oemid: 0,
+            e_oeminfo: 0,
+            e_res2: [0; 10],
+            e_lfanew: 0,
+        };
+        let file_header = FileHeader {
+            machine: 0x014C,
+            number_of_sections: 1,
+            time_date_stamp: 0,
+            pointer_to_symbol_table: 0,
+            number_of_symbols: 0,
+            size_of_optional_header: 0,
+            characteristics: 0,
+        };
+        let optional_header = OptionalHeader32 {
+            magic: 0x10B,
+            major_linker_version: 0,
+            minor_linker_version: 0,
+            size_of_code: 0,
+            size_of_initialized_data: 0,
+            size_of_uninitialized_data: 0,
+            address_of_entry_point: 0,
+            base_of_code: 0,
+            base_of_data: 0,
+            image_base: base,
+            section_alignment: 0x1000,
+            file_alignment: 0x200,
+            major_operating_system_version: 0,
+            minor_operating_system_version: 0,
+            major_image_version: 0,
+            minor_image_version: 0,
+            major_subsystem_version: 0,
+            minor_subsystem_version: 0,
+            win32_version_value: 0,
+            size_of_image: size,
+            size_of_headers: 0,
+            checksum: 0,
+            subsystem: 0,
+            dll_characteristics: 0,
+            size_of_stack_reserve: 0,
+            size_of_stack_commit: 0,
+            size_of_heap_reserve: 0,
+            size_of_heap_commit: 0,
+            loader_flags: 0,
+            number_of_rva_and_sizes: 0,
+        };
+        let section = SectionHeader {
+            name: ".text".to_string(),
+            virtual_size: size,
+            virtual_address: 0,
+            raw_size: size,
+            raw_ptr: 0,
+            pointer_to_relocations: 0,
+            pointer_to_linenumbers: 0,
+            number_of_relocations: 0,
+            number_of_linenumbers: 0,
+            characteristics: IMAGE_SCN_MEM_EXECUTE,
+        };
+        PeFile {
+            dos_header,
+            file_header,
+            optional_header,
+            sections: vec![section],
+            data_directories: vec![DataDirectory { rva: 0, size: 0 }],
+            directories: PeDirectories::default(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+        }
+    }
+
+    fn build_test_vm(code: &[u8]) -> Vm {
+        let mut vm = Vm::new(VmConfig::new().architecture(Architecture::X86)).expect("vm");
+        let base = 0x1000u32;
+        let mem_len = 0x2000usize;
+        vm.base = base;
+        vm.memory = vec![0u8; mem_len];
+        vm.memory[..code.len()].copy_from_slice(code);
+        vm.regs = Registers::default();
+        vm.regs.esp = base + mem_len as u32 - 4;
+        vm.stack_top = vm.regs.esp;
+        vm.modules.clear();
+        vm.modules.push(LoadedModule {
+            name: "test.exe".to_string(),
+            guest_path: String::new(),
+            host_path: String::new(),
+            base,
+            size: mem_len as u32,
+            pe: dummy_pe(base, mem_len as u32),
+        });
+        vm.main_module = Some(base);
+        vm
+    }
+
+    fn ensure_cache_for(vm: &Vm) {
+        let key = block_cache_key(vm);
+        let mut guard = block_cache_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cache = guard.entry(key).or_insert_with(|| BlockCache::new(vm));
+        cache.enabled = true;
+        cache.prefetch = false;
+        cache.prescan = false;
+        cache.blocks.clear();
+        cache.order.clear();
+    }
+
+    fn clear_cache_for(vm: &Vm) {
+        let key = block_cache_key(vm);
+        let mut guard = block_cache_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&key);
+    }
+
+    #[test]
+    fn block_cache_executes_basic_block() {
+        // mov eax,1; add eax,2; ret
+        let code = [0xB8, 0x01, 0x00, 0x00, 0x00, 0x05, 0x02, 0x00, 0x00, 0x00, 0xC3];
+        let mut vm = build_test_vm(&code);
+        vm.regs.eip = vm.base;
+        ensure_cache_for(&vm);
+        let mut steps = 0u64;
+        let mut thread_tick = 0u64;
+        let mut hot = HotTracker::new();
+        let mut fast = FastHotspot::new(&vm);
+        let executed = block_cache_try_execute(
+            &mut vm,
+            &mut steps,
+            &mut thread_tick,
+            &mut hot,
+            &mut fast,
+            0,
+        )
+        .expect("block execute");
+        assert!(executed);
+        assert_eq!(vm.regs.eax, 3);
+        assert_eq!(vm.regs.eip, 0);
+        clear_cache_for(&vm);
+    }
+
+    #[test]
+    fn block_cache_invalidates_on_write() {
+        // mov eax,1; ret
+        let code = [0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3];
+        let mut vm = build_test_vm(&code);
+        let entry = vm.base;
+        ensure_cache_for(&vm);
+        let key = block_cache_key(&vm);
+        {
+            let mut guard = block_cache_registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let cache = guard.get_mut(&key).expect("cache");
+            let block = build_block(&vm, entry, cache.max_insns, cache.max_bytes).expect("block");
+            cache.insert_block(Arc::new(block));
+            assert!(cache.blocks.contains_key(&entry));
+        }
+        // mov eax,5; ret
+        let code2 = [0xB8, 0x05, 0x00, 0x00, 0x00, 0xC3];
+        vm.write_bytes(entry, &code2).expect("write");
+        {
+            let guard = block_cache_registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let cache = guard.get(&key).expect("cache");
+            assert!(!cache.blocks.contains_key(&entry));
+        }
+        vm.execute(entry).expect("execute");
+        assert_eq!(vm.regs.eax, 5);
+        clear_cache_for(&vm);
+    }
+
+    #[test]
+    fn block_cache_prefetches_direct_target() {
+        // jmp +5 -> target at base+7, then mov eax,42; ret
+        let mut code = vec![0xEB, 0x05, 0x90, 0x90, 0x90, 0x90, 0x90];
+        code.extend_from_slice(&[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]);
+        let vm = build_test_vm(&code);
+        let entry = vm.base;
+        let target = entry + 7;
+        let mut cache = BlockCache::new(&vm);
+        cache.enabled = true;
+        cache.prefetch = true;
+        cache.prescan = false;
+        let block = cache.get_block(&vm, entry);
+        assert!(block.is_some());
+        assert!(cache.blocks.contains_key(&entry));
+        assert!(cache.blocks.contains_key(&target));
+    }
 }

@@ -1,4 +1,5 @@
 use crate::pe::PeFile;
+use super::exec::block_cache_on_module_load;
 use crate::vm::state::LoadedModule;
 use crate::vm::{Value, Vm, VmError};
 
@@ -163,6 +164,7 @@ impl Vm {
             size: module_size,
             pe,
         });
+        block_cache_on_module_load(self);
         self.resolve_imports_at(&pe_clone, module_base, false)?;
         self.init_module_entry(module_base, &pe_clone)?;
         Ok(module_base)

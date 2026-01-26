@@ -16,6 +16,7 @@ encoding_rs = "0.8"
 flate2 = "1.0"
 font8x8 = "0.3"
 fontdue = "0.8"
+iced-x86 = "1.21"
 libc = "0.2"
 native-tls = "0.2"
 sdl2 = { version = "0.36", features = ["bundled"], optional = true }

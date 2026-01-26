@@ -1,6 +1,7 @@
 use crate::pe::PeFile;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::exec::{block_cache_invalidate_range, block_cache_on_module_load};
 use super::modules::module_name_from_pe;
 use crate::vm::state::LoadedModule;
 use crate::vm::*;
@@ -93,6 +94,7 @@ impl Vm {
             size: image_size as u32,
             pe: pe.clone(),
         });
+        block_cache_on_module_load(self);
         self.fpu_reset();
         Ok(())
     }
@@ -191,6 +193,7 @@ impl Vm {
         self.trace_write("write_u8", addr, 1, Some(&[value]));
         if let Some(slot) = self.memory.get_mut(offset) {
             *slot = value;
+            block_cache_invalidate_range(self, addr, 1);
             Ok(())
         } else {
             Err(VmError::MemoryOutOfRange)
@@ -208,6 +211,7 @@ impl Vm {
         let bytes = value.to_le_bytes();
         self.trace_write("write_u16", addr, bytes.len(), Some(&bytes));
         self.memory[offset..offset + 2].copy_from_slice(&bytes);
+        block_cache_invalidate_range(self, addr, 2);
         Ok(())
     }
 
@@ -222,6 +226,7 @@ impl Vm {
         let bytes = value.to_le_bytes();
         self.trace_write("write_u32", addr, bytes.len(), Some(&bytes));
         self.memory[offset..offset + 4].copy_from_slice(&bytes);
+        block_cache_invalidate_range(self, addr, 4);
         Ok(())
     }
 
@@ -236,6 +241,7 @@ impl Vm {
         let bytes = value.to_le_bytes();
         self.trace_write("write_u64", addr, bytes.len(), Some(&bytes));
         self.memory[offset..offset + 8].copy_from_slice(&bytes);
+        block_cache_invalidate_range(self, addr, 8);
         Ok(())
     }
 
@@ -250,6 +256,7 @@ impl Vm {
         }
         self.trace_write("write_bytes", addr, bytes.len(), Some(bytes));
         self.memory[offset..end].copy_from_slice(bytes);
+        block_cache_invalidate_range(self, addr, bytes.len());
         Ok(())
     }
 
@@ -267,6 +274,7 @@ impl Vm {
         }
         self.trace_write("memset", addr, len, Some(&[value]));
         self.memory[offset..end].fill(value);
+        block_cache_invalidate_range(self, addr, len);
         Ok(())
     }
 
