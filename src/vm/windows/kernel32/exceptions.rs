@@ -5,10 +5,6 @@ use crate::vm::{Value, Vm};
 
 
 define_stub_fn!(DLL_NAME, rtl_unwind, 0);
-define_stub_fn!(DLL_NAME, add_vectored_exception_handler, 1);
-define_stub_fn!(DLL_NAME, remove_vectored_exception_handler, 1);
-define_stub_fn!(DLL_NAME, add_vectored_continue_handler, 1);
-define_stub_fn!(DLL_NAME, remove_vectored_continue_handler, 1);
 
 pub fn register(vm: &mut Vm) {
     vm.register_import_stdcall(
@@ -43,7 +39,19 @@ pub fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         DLL_NAME,
+        "add_vectored_exception_handler",
+        crate::vm::stdcall_args(2),
+        add_vectored_exception_handler,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
         "RemoveVectoredExceptionHandler",
+        crate::vm::stdcall_args(1),
+        remove_vectored_exception_handler,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "remove_vectored_exception_handler",
         crate::vm::stdcall_args(1),
         remove_vectored_exception_handler,
     );
@@ -55,7 +63,19 @@ pub fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         DLL_NAME,
+        "add_vectored_continue_handler",
+        crate::vm::stdcall_args(2),
+        add_vectored_continue_handler,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
         "RemoveVectoredContinueHandler",
+        crate::vm::stdcall_args(1),
+        remove_vectored_continue_handler,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "remove_vectored_continue_handler",
         crate::vm::stdcall_args(1),
         remove_vectored_continue_handler,
     );
@@ -119,4 +139,60 @@ fn raise_exception(vm: &mut Vm, stack_ptr: u32) -> u32 {
     }
     let _ = vm.heap_free(record_ptr);
     0
+}
+
+fn add_vectored_exception_handler(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_first, handler) = vm_args!(vm, stack_ptr; u32, u32);
+    if std::env::var("PE_VM_TRACE_IMPORTS").is_ok() {
+        eprintln!(
+            "[pe_vm] AddVectoredExceptionHandler handler=0x{handler:08X}"
+        );
+    }
+    if handler == 0 {
+        0
+    } else {
+        handler
+    }
+}
+
+fn remove_vectored_exception_handler(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (handle,) = vm_args!(vm, stack_ptr; u32);
+    if std::env::var("PE_VM_TRACE_IMPORTS").is_ok() {
+        eprintln!(
+            "[pe_vm] RemoveVectoredExceptionHandler handle=0x{handle:08X}"
+        );
+    }
+    if handle == 0 {
+        0
+    } else {
+        1
+    }
+}
+
+fn add_vectored_continue_handler(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_first, handler) = vm_args!(vm, stack_ptr; u32, u32);
+    if std::env::var("PE_VM_TRACE_IMPORTS").is_ok() {
+        eprintln!(
+            "[pe_vm] AddVectoredContinueHandler handler=0x{handler:08X}"
+        );
+    }
+    if handler == 0 {
+        0
+    } else {
+        handler
+    }
+}
+
+fn remove_vectored_continue_handler(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (handle,) = vm_args!(vm, stack_ptr; u32);
+    if std::env::var("PE_VM_TRACE_IMPORTS").is_ok() {
+        eprintln!(
+            "[pe_vm] RemoveVectoredContinueHandler handle=0x{handle:08X}"
+        );
+    }
+    if handle == 0 {
+        0
+    } else {
+        1
+    }
 }

@@ -4,8 +4,6 @@ pub const DLL_NAME: &str = "COMDLG32.dll";
 
 use crate::vm::Vm;
 
-define_stub_fn!(DLL_NAME, get_open_file_name_a, 0);
-
 // Register minimal common dialog APIs used by dialog clients.
 pub fn register(vm: &mut Vm) {
     vm.register_import_stdcall(
@@ -14,6 +12,33 @@ pub fn register(vm: &mut Vm) {
         crate::vm::stdcall_args(1),
         get_open_file_name_a,
     );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "GetOpenFileNameW",
+        crate::vm::stdcall_args(1),
+        get_open_file_name_w,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "GetSaveFileNameW",
+        crate::vm::stdcall_args(1),
+        get_save_file_name_w,
+    );
+}
+
+fn get_open_file_name_a(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "GetOpenFileNameA");
+    0
+}
+
+fn get_open_file_name_w(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "GetOpenFileNameW");
+    0
+}
+
+fn get_save_file_name_w(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "GetSaveFileNameW");
+    0
 }
 
 #[cfg(test)]

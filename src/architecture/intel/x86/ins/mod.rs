@@ -167,6 +167,8 @@ pub(crate) fn build_instruction_set() -> InstructionSet {
 
     // POP register
     inst.register_range(PopEax, PopEdi, stack::pop_reg);
+    inst.register(Pusha, stack::pusha);
+    inst.register(Popa, stack::popa);
 
     // BOUND instruction
     inst.register(Bound, bound::bound);
@@ -213,11 +215,17 @@ pub(crate) fn build_instruction_set() -> InstructionSet {
     // XCHG EAX, reg
     inst.register_range(XchgEaxEcx, XchgEaxEdi, atomic::xchg_eax_reg);
 
-    // CDQ, FWAIT, PUSHFD, POPFD
+    // CBW/CWDE, CDQ, FWAIT, PUSHFD, POPFD, SAHF, LAHF, CLC/STC/CMC
+    inst.register(Cwde, system::cwde);
     inst.register(Cdq, system::cdq);
     inst.register(Fwait, system::fwait);
     inst.register(Pushfd, stack::pushfd);
     inst.register(Popfd, stack::popfd);
+    inst.register(Sahf, system::sahf);
+    inst.register(Lahf, system::lahf);
+    inst.register(Clc, system::clc);
+    inst.register(Stc, system::stc);
+    inst.register(Cmc, system::cmc);
 
     // MOV with memory offset
     inst.register(MovMoffsToAl, mov::mov_moffs_to_al);
@@ -228,6 +236,8 @@ pub(crate) fn build_instruction_set() -> InstructionSet {
     // String operations
     inst.register(Movsb, mov::movsb);
     inst.register(Movsd, mov::movsd);
+    inst.register(Cmpsb, mov::cmpsb);
+    inst.register(Cmpsd, mov::cmpsd);
     inst.register(TestAlImm8, logic::test_al_imm8);
     inst.register(TestEaxImm32, logic::test_eax_imm32);
     inst.register(Stosb, mov::stosb);

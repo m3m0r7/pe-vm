@@ -112,6 +112,10 @@ pub(crate) enum Opcode {
     PopEsi = 0x5E,
     PopEdi = 0x5F,
 
+    // PUSHA/POPA
+    Pusha = 0x60,
+    Popa = 0x61,
+
     // BOUND
     Bound = 0x62,
 
@@ -176,11 +180,19 @@ pub(crate) enum Opcode {
     XchgEaxEsi = 0x96,
     XchgEaxEdi = 0x97,
 
-    // CDQ, FWAIT, PUSHFD, POPFD
+    // CBW/CWDE, CDQ, FWAIT, PUSHFD, POPFD
+    Cwde = 0x98,
     Cdq = 0x99,
     Fwait = 0x9B,
     Pushfd = 0x9C,
     Popfd = 0x9D,
+    Sahf = 0x9E,
+    Lahf = 0x9F,
+
+    // Flag control
+    Cmc = 0xF5,
+    Clc = 0xF8,
+    Stc = 0xF9,
 
     // MOV with memory offset
     MovMoffsToAl = 0xA0,
@@ -191,6 +203,8 @@ pub(crate) enum Opcode {
     // String operations
     Movsb = 0xA4,
     Movsd = 0xA5,
+    Cmpsb = 0xA6,
+    Cmpsd = 0xA7,
     TestAlImm8 = 0xA8,
     TestEaxImm32 = 0xA9,
     Stosb = 0xAA,
@@ -451,11 +465,14 @@ impl Opcode {
             0x96 => Some(Self::XchgEaxEsi),
             0x97 => Some(Self::XchgEaxEdi),
 
-            // CDQ, FWAIT, PUSHFD, POPFD
+            // CBW/CWDE, CDQ, FWAIT, PUSHFD, POPFD
+            0x98 => Some(Self::Cwde),
             0x99 => Some(Self::Cdq),
             0x9B => Some(Self::Fwait),
             0x9C => Some(Self::Pushfd),
             0x9D => Some(Self::Popfd),
+            0x9E => Some(Self::Sahf),
+            0x9F => Some(Self::Lahf),
 
             // MOV moffs
             0xA0 => Some(Self::MovMoffsToAl),
@@ -543,6 +560,11 @@ impl Opcode {
             0xED => Some(Self::InEaxDx),
             0xEE => Some(Self::OutDxAl),
             0xEF => Some(Self::OutDxEax),
+
+            // Flag control
+            0xF5 => Some(Self::Cmc),
+            0xF8 => Some(Self::Clc),
+            0xF9 => Some(Self::Stc),
 
             // Groups
             0xF6 => Some(Self::GroupF6),
@@ -725,6 +747,12 @@ pub(crate) enum ExtendedOpcode {
     Cmpxchg = 0xB1,
     Xadd = 0xC1,
 
+    // Double-precision shifts
+    ShldImm8 = 0xA4,
+    ShldCl = 0xA5,
+    ShrdImm8 = 0xAC,
+    ShrdCl = 0xAD,
+
     // Move with zero/sign extension
     MovzxRm8 = 0xB6,
     MovzxRm16 = 0xB7,
@@ -733,6 +761,12 @@ pub(crate) enum ExtendedOpcode {
 
     // Bit operations
     BitGroup = 0xBA,
+    BsfRm32R32 = 0xBC,
+    BsrRm32R32 = 0xBD,
+    BtRm32R32 = 0xA3,
+    BtsRm32R32 = 0xAB,
+    BtrRm32R32 = 0xB3,
+    BtcRm32R32 = 0xBB,
 }
 
 impl ExtendedOpcode {
@@ -832,11 +866,21 @@ impl ExtendedOpcode {
             0x9F => Some(Self::Setg),
 
             // Other
+            0xA3 => Some(Self::BtRm32R32),
+            0xA4 => Some(Self::ShldImm8),
+            0xA5 => Some(Self::ShldCl),
+            0xAB => Some(Self::BtsRm32R32),
+            0xAC => Some(Self::ShrdImm8),
+            0xAD => Some(Self::ShrdCl),
             0xAF => Some(Self::Imul),
             0xB1 => Some(Self::Cmpxchg),
+            0xB3 => Some(Self::BtrRm32R32),
             0xB6 => Some(Self::MovzxRm8),
             0xB7 => Some(Self::MovzxRm16),
             0xBA => Some(Self::BitGroup),
+            0xBB => Some(Self::BtcRm32R32),
+            0xBC => Some(Self::BsfRm32R32),
+            0xBD => Some(Self::BsrRm32R32),
             0xBE => Some(Self::MovsxRm8),
             0xBF => Some(Self::MovsxRm16),
             0xC1 => Some(Self::Xadd),
@@ -925,6 +969,16 @@ pub(crate) fn supported_extended_opcodes() -> Vec<u8> {
         ExtendedOpcode::Xgetbv as u8,
         ExtendedOpcode::Cpuid as u8,
         ExtendedOpcode::Nop as u8,
+        ExtendedOpcode::BtRm32R32 as u8,
+        ExtendedOpcode::ShldImm8 as u8,
+        ExtendedOpcode::ShldCl as u8,
+        ExtendedOpcode::BtsRm32R32 as u8,
+        ExtendedOpcode::ShrdImm8 as u8,
+        ExtendedOpcode::ShrdCl as u8,
+        ExtendedOpcode::BtrRm32R32 as u8,
+        ExtendedOpcode::BtcRm32R32 as u8,
+        ExtendedOpcode::BsfRm32R32 as u8,
+        ExtendedOpcode::BsrRm32R32 as u8,
         ExtendedOpcode::MovupsToXmm as u8,
         ExtendedOpcode::MovupsFromXmm as u8,
         ExtendedOpcode::MovlpsFromXmm as u8,

@@ -14,6 +14,12 @@ pub(super) fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         "KERNEL32.dll",
+        "GetSystemTime",
+        crate::vm::stdcall_args(1),
+        get_system_time,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
         "GetLocalTime",
         crate::vm::stdcall_args(1),
         get_local_time,
@@ -64,6 +70,22 @@ fn get_system_time_as_filetime(vm: &mut Vm, stack_ptr: u32) -> u32 {
         );
     }
 
+    0
+}
+
+fn get_system_time(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (out_ptr,) = vm_args!(vm, stack_ptr; u32);
+    if out_ptr == 0 {
+        return 0;
+    }
+    let parts = super::helpers::now_parts();
+    write_system_time(vm, out_ptr, &parts);
+    if std::env::var("PE_VM_TRACE_TIME").is_ok() {
+        eprintln!(
+            "[pe_vm] GetSystemTime ptr=0x{out_ptr:08X} year={} month={} day={} hour={} min={} sec={} ms={}",
+            parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second, parts.millis
+        );
+    }
     0
 }
 

@@ -5,6 +5,7 @@ use super::constants::{
     ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_TYPE_DISK, INVALID_FILE_ATTRIBUTES,
 };
+use super::helpers::read_w_string;
 use crate::vm::windows::kernel32::time::helpers::write_filetime;
 
 pub(super) fn register(vm: &mut Vm) {
@@ -19,6 +20,12 @@ pub(super) fn register(vm: &mut Vm) {
         "GetFileAttributesA",
         crate::vm::stdcall_args(1),
         get_file_attributes_a,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
+        "GetFileAttributesW",
+        crate::vm::stdcall_args(1),
+        get_file_attributes_w,
     );
     vm.register_import_stdcall(
         "KERNEL32.dll",
@@ -117,6 +124,53 @@ fn get_file_attributes_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     result
 }
 
+fn get_file_attributes_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (path_ptr,) = vm_args!(vm, stack_ptr; u32);
+    if path_ptr == 0 {
+        vm.set_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_FILE_ATTRIBUTES;
+    }
+    let path = read_w_string(vm, path_ptr);
+    let result = if vm.file_exists(&path) {
+        let host_path = vm.map_path(&path);
+        let metadata = std::fs::metadata(&host_path).ok();
+        if metadata.as_ref().map(|meta| meta.is_dir()).unwrap_or(false) {
+            FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            let mut attrs = FILE_ATTRIBUTE_ARCHIVE;
+            if metadata
+                .as_ref()
+                .map(|meta| meta.permissions().readonly())
+                .unwrap_or(false)
+            {
+                attrs |= FILE_ATTRIBUTE_READONLY;
+            }
+            if attrs == 0 {
+                FILE_ATTRIBUTE_NORMAL
+            } else {
+                attrs
+            }
+        }
+    } else {
+        vm.set_last_error(ERROR_FILE_NOT_FOUND);
+        INVALID_FILE_ATTRIBUTES
+    };
+    if std::env::var("PE_VM_TRACE").is_ok()
+        || std::env::var("PE_VM_TRACE_FILEATTR").is_ok()
+        || result == INVALID_FILE_ATTRIBUTES
+    {
+        let host_path = vm.map_path(&path);
+        let ret_addr = vm.read_u32(stack_ptr).ok();
+        let ret = ret_addr
+            .map(|addr| format!(" ret=0x{addr:08X}"))
+            .unwrap_or_default();
+        eprintln!(
+            "[pe_vm] GetFileAttributesW: {path} -> 0x{result:08X} (host={host_path}){ret}"
+        );
+    }
+    result
+}
+
 fn get_file_attributes_ex_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (path_ptr, _level, out_ptr) = vm_args!(vm, stack_ptr; u32, u32, u32);
     if path_ptr == 0 || out_ptr == 0 {
@@ -129,6 +183,18 @@ fn get_file_attributes_ex_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let has_virtual = vm.virtual_files.contains_key(&host_path);
     if meta.is_none() && !has_virtual {
         vm.set_last_error(ERROR_FILE_NOT_FOUND);
+        if std::env::var("PE_VM_TRACE").is_ok()
+            || std::env::var("PE_VM_TRACE_FILEATTR").is_ok()
+            || std::env::var("PE_VM_TRACE_FILEATTR_ALL").is_ok()
+        {
+            let ret_addr = vm.read_u32(stack_ptr).ok();
+            let ret = ret_addr
+                .map(|addr| format!(" ret=0x{addr:08X}"))
+                .unwrap_or_default();
+            eprintln!(
+                "[pe_vm] GetFileAttributesExW: {path} -> 0 (host={host_path}){ret}"
+            );
+        }
         return 0;
     }
     let attrs = file_attributes_for_meta(meta.as_ref());
@@ -149,6 +215,18 @@ fn get_file_attributes_ex_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let _ = vm.write_u32(out_ptr + 28, (size >> 32) as u32);
     let _ = vm.write_u32(out_ptr + 32, size as u32);
     vm.set_last_error(0);
+    if std::env::var("PE_VM_TRACE").is_ok()
+        || std::env::var("PE_VM_TRACE_FILEATTR").is_ok()
+        || std::env::var("PE_VM_TRACE_FILEATTR_ALL").is_ok()
+    {
+        let ret_addr = vm.read_u32(stack_ptr).ok();
+        let ret = ret_addr
+            .map(|addr| format!(" ret=0x{addr:08X}"))
+            .unwrap_or_default();
+        eprintln!(
+            "[pe_vm] GetFileAttributesExW: {path} -> 1 (host={host_path}){ret}"
+        );
+    }
     1
 }
 

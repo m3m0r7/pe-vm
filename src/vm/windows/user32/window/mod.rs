@@ -36,6 +36,14 @@ pub(crate) fn window_proc_for_hwnd(hwnd: u32) -> Option<u32> {
     window_ops::window_proc_for_hwnd(hwnd)
 }
 
+pub(crate) fn window_thread_for_hwnd(hwnd: u32) -> Option<u32> {
+    window_ops::window_thread_for_hwnd(hwnd)
+}
+
+pub(crate) fn window_for_thread(thread_id: u32) -> Option<u32> {
+    window_ops::window_for_thread(thread_id)
+}
+
 pub fn register(vm: &mut Vm) {
     window_ops::register(vm);
     dialog::register(vm);

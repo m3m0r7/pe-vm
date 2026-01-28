@@ -3,6 +3,9 @@
 use crate::vm::Vm;
 
 const DLL: &str = "MSVCR100.dll";
+const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
+const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
 
 fn read_c_string(vm: &Vm, ptr: u32) -> String {
     if ptr == 0 {
@@ -39,6 +42,40 @@ fn open_with_flags(vm: &mut Vm, path: &str, oflag: u32) -> Result<u32, u32> {
             Ok(handle)
         }
         Err(_) => Err(2), // ENOENT
+    }
+}
+
+fn get_osfhandle_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (fd,) = vm_args!(vm, stack_ptr; u32);
+    match fd {
+        0 => STD_INPUT_HANDLE,
+        1 => STD_OUTPUT_HANDLE,
+        2 => STD_ERROR_HANDLE,
+        _ => fd,
+    }
+}
+
+fn open_osfhandle_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (handle, _flags) = vm_args!(vm, stack_ptr; u32, u32);
+    match handle {
+        STD_INPUT_HANDLE => 0,
+        STD_OUTPUT_HANDLE => 1,
+        STD_ERROR_HANDLE => 2,
+        _ => handle,
+    }
+}
+
+fn stat_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (path_ptr, stat_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    let path = read_c_string(vm, path_ptr);
+    let exists = vm.file_exists(&path);
+    if stat_ptr != 0 {
+        let _ = vm.memset(stat_ptr, 0, 64);
+    }
+    if exists {
+        0
+    } else {
+        u32::MAX
     }
 }
 
@@ -163,6 +200,9 @@ fn wcreat_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
 
 fn close_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (handle,) = vm_args!(vm, stack_ptr; u32);
+    if handle <= 2 {
+        return 0;
+    }
     if vm.file_close(handle) {
         0
     } else {
@@ -173,6 +213,9 @@ fn close_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
 fn read_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (handle, buf_ptr, count) = vm_args!(vm, stack_ptr; u32, u32, u32);
     if count == 0 {
+        return 0;
+    }
+    if handle == 0 {
         return 0;
     }
     let Some(bytes) = vm.file_read(handle, count as usize) else {
@@ -190,6 +233,10 @@ fn write_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let mut data = Vec::with_capacity(count as usize);
     for i in 0..count {
         data.push(vm.read_u8(buf_ptr.wrapping_add(i)).unwrap_or(0));
+    }
+    if handle == 1 || handle == 2 {
+        vm.write_stdout(&String::from_utf8_lossy(&data));
+        return count;
     }
     vm.file_write(handle, &data).unwrap_or(0) as u32
 }
@@ -353,6 +400,8 @@ define_stub_fn!(DLL, badioinfo, 0);
 
 pub fn register(vm: &mut Vm) {
     // Low-level file I/O
+    vm.register_import(DLL, "_get_osfhandle", get_osfhandle_impl);
+    vm.register_import(DLL, "_open_osfhandle", open_osfhandle_impl);
     vm.register_import(DLL, "_open", open_impl);
     vm.register_import(DLL, "_wopen", wopen_impl);
     vm.register_import(DLL, "_sopen", sopen_impl);
@@ -408,6 +457,8 @@ pub fn register(vm: &mut Vm) {
     vm.register_import(DLL, "_wrmdir", wrmdir_impl);
     vm.register_import(DLL, "_getdrive", getdrive_impl);
     vm.register_import(DLL, "_chdrive", chdrive_impl);
+
+    vm.register_import(DLL, "_stat", stat_impl);
 
     // File find
     vm.register_import(DLL, "_findfirst32", findfirst32_impl);

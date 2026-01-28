@@ -36,11 +36,13 @@ pub fn register(vm: &mut Vm) {
 
 fn malloc_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (size,) = vm_args!(vm, stack_ptr; u32);
+    let size = if size == 0 { 1 } else { size };
     vm.heap_alloc(size as usize)
 }
 
 fn malloc_dbg(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (size, _block, _file, _line) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    let size = if size == 0 { 1 } else { size };
     vm.heap_alloc(size as usize)
 }
 

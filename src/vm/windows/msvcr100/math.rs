@@ -65,14 +65,33 @@ define_stub_fn!(DLL, y1, 0);
 define_stub_fn!(DLL, yn, 0);
 define_stub_fn!(DLL, scalb, 0);
 define_stub_fn!(DLL, logb, 0);
-define_stub_fn!(DLL, nextafter, 0);
+fn nextafter(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let x_bits = vm.read_u64(stack_ptr.wrapping_add(4)).unwrap_or(0);
+    let y_bits = vm.read_u64(stack_ptr.wrapping_add(12)).unwrap_or(0);
+    let x = f64::from_bits(x_bits);
+    let y = f64::from_bits(y_bits);
+    let result = if x.is_nan() || y.is_nan() {
+        x + y
+    } else if x == y {
+        y
+    } else if x == 0.0 {
+        let sign = if y.is_sign_negative() { 1u64 << 63 } else { 0 };
+        f64::from_bits(sign | 1)
+    } else {
+        let mut bits = x.to_bits();
+        let toward_positive = x < y;
+        if toward_positive == (x > 0.0) {
+            bits = bits.wrapping_add(1);
+        } else {
+            bits = bits.wrapping_sub(1);
+        }
+        f64::from_bits(bits)
+    };
+    let _ = vm.fpu_push(result);
+    0
+}
 define_stub_fn!(DLL, huge, 0);
 define_stub_fn!(DLL, fpreset, 0);
-define_stub_fn!(DLL, control87, 0);
-define_stub_fn!(DLL, control87_2, 0);
-define_stub_fn!(DLL, statusfp, 0);
-define_stub_fn!(DLL, statusfp2, 0);
-define_stub_fn!(DLL, clearfp, 0);
 define_stub_fn!(DLL, fpecode, 0);
 define_stub_fn!(DLL, sw_matherr, 0);
 define_stub_fn!(DLL, matherr, 0);
@@ -121,6 +140,43 @@ fn controlfp_s(vm: &mut Vm, stack_ptr: u32) -> u32 {
             "[pe_vm] _controlfp_s current_ptr=0x{current_ptr:08X} new=0x{new_control:08X} mask=0x{mask:08X} -> 0x{value:08X}"
         );
     }
+    0
+}
+
+fn control87_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (new_control, mask) = vm_args!(vm, stack_ptr; u32, u32);
+    new_control & mask
+}
+
+fn control87_2_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (new_control, mask, current_ptr, previous_ptr) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    let value = new_control & mask;
+    if current_ptr != 0 {
+        let _ = vm.write_u32(current_ptr, value);
+    }
+    if previous_ptr != 0 {
+        let _ = vm.write_u32(previous_ptr, value);
+    }
+    0
+}
+
+fn statusfp_impl(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0
+}
+
+fn statusfp2_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (status_ptr, control_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    if status_ptr != 0 {
+        let _ = vm.write_u32(status_ptr, 0);
+    }
+    if control_ptr != 0 {
+        let _ = vm.write_u32(control_ptr, 0);
+    }
+    0
+}
+
+fn clearfp_impl(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     0
 }
 
@@ -197,13 +253,15 @@ pub fn register(vm: &mut Vm) {
     // Floating point constants and control
     vm.register_import(DLL, "_HUGE", huge);
     vm.register_import(DLL, "_fpreset", fpreset);
-    vm.register_import(DLL, "_control87", control87);
-    vm.register_import(DLL, "__control87_2", control87_2);
+    vm.register_import(DLL, "_control87", control87_impl);
+    vm.register_import(DLL, "control87", control87_impl);
+    vm.register_import(DLL, "__control87_2", control87_2_impl);
     vm.register_import(DLL, "_controlfp", controlfp);
     vm.register_import(DLL, "_controlfp_s", controlfp_s);
-    vm.register_import(DLL, "_statusfp", statusfp);
-    vm.register_import(DLL, "_statusfp2", statusfp2);
-    vm.register_import(DLL, "_clearfp", clearfp);
+    vm.register_import(DLL, "_statusfp", statusfp_impl);
+    vm.register_import(DLL, "_statusfp2", statusfp2_impl);
+    vm.register_import(DLL, "_clearfp", clearfp_impl);
+    vm.register_import(DLL, "clearfp", clearfp_impl);
     vm.register_import(DLL, "__fpecode", fpecode);
     vm.register_import(DLL, "__sw_matherr", sw_matherr);
     vm.register_import(DLL, "_matherr", matherr);

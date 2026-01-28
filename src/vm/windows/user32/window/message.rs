@@ -4,10 +4,31 @@ use crate::vm::{Value, Vm};
 
 use super::dialog;
 use super::window_proc_for_hwnd;
+use super::window_ops::destroy_window_by_hwnd;
+use super::window_ops::window_thread_for_hwnd;
 
 /// Counter for registered window messages (starts above WM_USER range)
 static NEXT_REGISTERED_MSG: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0xC000);
+
+const WM_PAINT: u32 = 0x000F;
+
+fn queue_paint_message(vm: &mut Vm, hwnd: u32) {
+    if hwnd == 0 {
+        return;
+    }
+    let thread_id = window_thread_for_hwnd(hwnd).unwrap_or_else(|| vm.thread_id());
+    vm.queue_thread_message(ThreadMessage {
+        thread_id,
+        hwnd,
+        msg: WM_PAINT,
+        wparam: 0,
+        lparam: 0,
+        time: 0,
+        pt_x: 0,
+        pt_y: 0,
+    });
+}
 
 /// ScreenToClient - Converts screen coordinates to client-area coordinates
 /// Parameters:
@@ -90,7 +111,9 @@ fn set_foreground_window(vm: &mut Vm, stack_ptr: u32) -> u32 {
 ///   - bErase: Whether to erase background
 ///     Returns: TRUE if succeeded, FALSE if failed
 fn invalidate_rect(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    // Always succeed - we don't track update regions
+    let (hwnd, _rect, _erase) = vm_args!(_vm, _stack_ptr; u32, u32, u32);
+    // We don't track update regions, but queue a paint to keep message loops active.
+    queue_paint_message(_vm, hwnd);
     1 // TRUE
 }
 
@@ -101,6 +124,8 @@ fn invalidate_rect(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
 ///   - bErase: Whether to erase background
 ///     Returns: TRUE if succeeded (always returns TRUE per MSDN)
 fn invalidate_rgn(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (hwnd, _rgn, _erase) = vm_args!(_vm, _stack_ptr; u32, u32, u32);
+    queue_paint_message(_vm, hwnd);
     // Always succeeds per Windows spec
     1 // TRUE
 }
@@ -113,6 +138,8 @@ fn invalidate_rgn(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
 ///   - flags: Redraw flags
 ///     Returns: TRUE if succeeded, FALSE if failed
 fn redraw_window(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (hwnd, _rect, _rgn, _flags) = vm_args!(_vm, _stack_ptr; u32, u32, u32, u32);
+    queue_paint_message(_vm, hwnd);
     // We don't track window painting
     1 // TRUE
 }
@@ -126,7 +153,10 @@ fn redraw_window(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
 ///     Returns: TRUE if succeeded, FALSE if failed
 fn post_message_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (hwnd, msg, wparam, lparam) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    let thread_id = crate::vm::windows::user32::window::window_thread_for_hwnd(hwnd)
+        .unwrap_or_else(|| vm.thread_id());
     vm.queue_thread_message(ThreadMessage {
+        thread_id,
         hwnd,
         msg,
         wparam,
@@ -227,6 +257,10 @@ fn call_window_proc_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     0
 }
 
+fn call_window_proc_w(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    call_window_proc_a(_vm, _stack_ptr)
+}
+
 /// DefWindowProcA - Default window procedure for messages not handled
 /// Parameters:
 ///   - hWnd: Handle to the window
@@ -235,7 +269,18 @@ fn call_window_proc_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
 ///   - lParam: Additional message-specific information
 ///     Returns: Result of message processing (depends on the message)
 fn def_window_proc_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    const WM_NCCREATE: u32 = 0x0081;
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_CLOSE: u32 = 0x0010;
     let (hwnd, msg, wparam, lparam) = vm_args!(_vm, _stack_ptr; u32, u32, u32, u32);
+    if msg == WM_NCCREATE {
+        // Allow window creation to continue.
+        return 1;
+    }
+    if matches!(msg, WM_CLOSE | WM_DESTROY) {
+        let _ = destroy_window_by_hwnd(_vm, hwnd);
+        return 0;
+    }
     if let Some(result) = dialog::dispatch_control_message(_vm, hwnd, msg, wparam, lparam) {
         return result;
     }
@@ -243,6 +288,10 @@ fn def_window_proc_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
         return result;
     }
     0
+}
+
+fn def_window_proc_w(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    def_window_proc_a(_vm, _stack_ptr)
 }
 
 /// UnregisterClassA - Unregisters a window class
@@ -336,9 +385,21 @@ pub(super) fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         DLL_NAME,
+        "CallWindowProcW",
+        crate::vm::stdcall_args(5),
+        call_window_proc_w,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
         "DefWindowProcA",
         crate::vm::stdcall_args(4),
         def_window_proc_a,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "DefWindowProcW",
+        crate::vm::stdcall_args(4),
+        def_window_proc_w,
     );
     vm.register_import_stdcall(
         DLL_NAME,

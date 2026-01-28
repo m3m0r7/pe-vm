@@ -176,6 +176,13 @@ pub(crate) fn movsd(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), 
     let size = if prefixes.operand_size_16 { 2u32 } else { 4u32 };
     let repeats = prefixes.rep;
     let count = if repeats { vm.reg32(REG_ECX) } else { 1 };
+    if repeats && std::env::var("PE_VM_TRACE_REP").is_ok() {
+        eprintln!(
+            "[pe_vm] rep movs size={size} count={count} esi=0x{:08X} edi=0x{:08X}",
+            vm.reg32(REG_ESI),
+            vm.reg32(REG_EDI)
+        );
+    }
     if repeats && try_fast_rep_movs(vm, cursor, size, count) {
         return Ok(());
     }
@@ -213,9 +220,25 @@ pub(crate) fn movsd(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), 
     Ok(())
 }
 
+pub(crate) fn cmpsb(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), VmError> {
+    cmps_common(vm, cursor, prefixes, 1)
+}
+
+pub(crate) fn cmpsd(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), VmError> {
+    let size = if prefixes.operand_size_16 { 2 } else { 4 };
+    cmps_common(vm, cursor, prefixes, size)
+}
+
 pub(crate) fn movsb(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), VmError> {
     let repeats = prefixes.rep;
     let count = if repeats { vm.reg32(REG_ECX) } else { 1 };
+    if repeats && std::env::var("PE_VM_TRACE_REP").is_ok() {
+        eprintln!(
+            "[pe_vm] rep movsb count={count} esi=0x{:08X} edi=0x{:08X}",
+            vm.reg32(REG_ESI),
+            vm.reg32(REG_EDI)
+        );
+    }
     if repeats && try_fast_rep_movs(vm, cursor, 1, count) {
         return Ok(());
     }
@@ -237,6 +260,58 @@ pub(crate) fn movsb(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), 
     if repeats {
         vm.set_reg32(REG_ECX, 0);
     }
+    vm.set_eip(cursor + 1);
+    Ok(())
+}
+
+fn cmps_common(vm: &mut Vm, cursor: u32, prefixes: Prefixes, size: u32) -> Result<(), VmError> {
+    let repeats = prefixes.rep || prefixes.repne;
+    let mut remaining = if repeats { vm.reg32(REG_ECX) } else { 1 };
+    let mut esi = vm.reg32(REG_ESI);
+    let mut edi = vm.reg32(REG_EDI);
+    while remaining > 0 {
+        match size {
+            1 => {
+                let src = vm.read_u8(esi)?;
+                let dst = vm.read_u8(edi)?;
+                let result = dst.wrapping_sub(src);
+                update_flags_sub8(vm, dst, src, result);
+            }
+            2 => {
+                let src = vm.read_u16(esi)?;
+                let dst = vm.read_u16(edi)?;
+                let result = dst.wrapping_sub(src);
+                update_flags_sub16(vm, dst, src, result);
+            }
+            4 => {
+                let src = vm.read_u32(esi)?;
+                let dst = vm.read_u32(edi)?;
+                let result = dst.wrapping_sub(src);
+                update_flags_sub32(vm, dst, src, result);
+            }
+            _ => unreachable!(),
+        }
+        if vm.df() {
+            esi = esi.wrapping_sub(size);
+            edi = edi.wrapping_sub(size);
+        } else {
+            esi = esi.wrapping_add(size);
+            edi = edi.wrapping_add(size);
+        }
+        remaining = remaining.wrapping_sub(1);
+        if !repeats {
+            break;
+        }
+        let condition = if prefixes.rep { vm.zf() } else { !vm.zf() };
+        if !condition || remaining == 0 {
+            break;
+        }
+    }
+    if repeats {
+        vm.set_reg32(REG_ECX, remaining);
+    }
+    vm.set_reg32(REG_ESI, esi);
+    vm.set_reg32(REG_EDI, edi);
     vm.set_eip(cursor + 1);
     Ok(())
 }
@@ -295,6 +370,12 @@ pub(crate) fn lodsd(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), 
 pub(crate) fn stosb(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), VmError> {
     let repeats = prefixes.rep;
     let count = if repeats { vm.reg32(REG_ECX) } else { 1 };
+    if repeats && std::env::var("PE_VM_TRACE_REP").is_ok() {
+        eprintln!(
+            "[pe_vm] rep stosb count={count} edi=0x{:08X}",
+            vm.reg32(REG_EDI)
+        );
+    }
     if repeats && try_fast_rep_stos(vm, cursor, 1, count, vm.reg8(REG_AL) as u32) {
         return Ok(());
     }
@@ -322,6 +403,12 @@ pub(crate) fn stosd(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), 
     let count = if repeats { vm.reg32(REG_ECX) } else { 1 };
     let mut dst = vm.reg32(REG_EDI);
     let value32 = vm.reg32(REG_EAX);
+    if repeats && std::env::var("PE_VM_TRACE_REP").is_ok() {
+        eprintln!(
+            "[pe_vm] rep stos size={size} count={count} edi=0x{:08X}",
+            dst
+        );
+    }
     if repeats && try_fast_rep_stos(vm, cursor, size, count, value32) {
         return Ok(());
     }

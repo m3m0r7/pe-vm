@@ -78,6 +78,13 @@ fn normalize_path(path: &str, windows: bool) -> String {
         return path.to_string();
     }
     let mut normalized = path.replace('/', "\\");
+    if let Some(stripped) = normalized.strip_prefix("\\\\?\\") {
+        if let Some(unc) = stripped.strip_prefix("UNC\\") {
+            normalized = format!("\\\\{unc}");
+        } else {
+            normalized = stripped.to_string();
+        }
+    }
     if normalized.starts_with("\\\\") {
         return normalized;
     }

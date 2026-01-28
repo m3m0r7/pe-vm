@@ -29,6 +29,12 @@ pub(super) fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         "KERNEL32.dll",
+        "lstrcmpW",
+        crate::vm::stdcall_args(2),
+        lstrcmp_w,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
         "lstrcmpiA",
         crate::vm::stdcall_args(2),
         lstrcmpi_a,
@@ -126,6 +132,16 @@ fn lstrcmp_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
         eprintln!(
             "[pe_vm] lstrcmpA left_ptr=0x{left_ptr:08X} right_ptr=0x{right_ptr:08X} left={left:?} right={right:?} left_raw={left_raw} right_raw={right_raw} result={result} ret=0x{ret_addr:08X}"
         );
+    }
+    result
+}
+
+fn lstrcmp_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let left = read_wstr_arg!(vm, vm.read_u32(stack_ptr + 4).unwrap_or(0));
+    let right = read_wstr_arg!(vm, vm.read_u32(stack_ptr + 8).unwrap_or(0));
+    let result = compare_strings(&left, &right) as u32;
+    if std::env::var("PE_VM_TRACE_STR").is_ok() {
+        eprintln!("[pe_vm] lstrcmpW left={left:?} right={right:?} result={result}");
     }
     result
 }

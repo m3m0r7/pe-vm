@@ -27,3 +27,7 @@ pub fn register(vm: &mut Vm) {
 pub(crate) fn advance_tick_count(ms: u64) {
     time::advance_tick_count(ms);
 }
+
+pub(crate) fn tick_count_millis() -> u64 {
+    time::tick_count_millis()
+}

@@ -1,8 +1,8 @@
 //! ADVAPI32 registry stubs.
 
 mod api;
-mod constants;
-mod helpers;
+pub(crate) mod constants;
+pub(crate) mod helpers;
 
 use crate::vm::Vm;
 

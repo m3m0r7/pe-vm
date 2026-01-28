@@ -4,11 +4,12 @@
 //! Since the VM is single-threaded, most operations are no-ops but we
 //! maintain proper state for critical sections.
 
-use crate::vm::state::EventHandle;
+use crate::vm::state::{EventHandle, SemaphoreHandle};
 use crate::vm::windows::kernel32::DLL_NAME;
-use crate::vm::Vm;
+use crate::vm::{Value, Vm};
 use crate::vm::windows::kernel32::dynamic::advance_tick_count;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 const CREATE_EVENT_MANUAL_RESET: u32 = 0x0000_0001;
 const CREATE_EVENT_INITIAL_SET: u32 = 0x0000_0002;
@@ -17,6 +18,8 @@ const WAIT_TIMEOUT: u32 = 0x0000_0102;
 const WAIT_FAILED: u32 = 0xFFFF_FFFF;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_TOO_MANY_POSTS: u32 = 298;
+const ERROR_INVALID_PARAMETER: u32 = 87;
 
 fn trace_sync_enabled() -> bool {
     static TRACE_SYNC: OnceLock<bool> = OnceLock::new();
@@ -53,6 +56,65 @@ fn find_event_by_name(vm: &Vm, name: &str) -> Option<u32> {
         .iter()
         .find(|(_, event)| event.name.as_deref() == Some(name))
         .map(|(handle, _)| *handle)
+}
+
+fn alloc_semaphore_handle(vm: &mut Vm) -> u32 {
+    let handle = vm.semaphore_next_handle;
+    vm.semaphore_next_handle = vm.semaphore_next_handle.wrapping_add(1);
+    handle
+}
+
+fn find_semaphore_by_name(vm: &Vm, name: &str) -> Option<u32> {
+    vm.semaphore_handles
+        .iter()
+        .find(|(_, sem)| sem.name.as_deref() == Some(name))
+        .map(|(handle, _)| *handle)
+}
+
+fn create_semaphore_common(
+    vm: &mut Vm,
+    initial_count: i32,
+    max_count: i32,
+    name: Option<String>,
+) -> u32 {
+    if max_count <= 0 || initial_count < 0 || initial_count > max_count {
+        vm.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if let Some(name) = name.as_ref() {
+        if let Some(existing) = find_semaphore_by_name(vm, name) {
+            vm.set_last_error(ERROR_ALREADY_EXISTS);
+            if trace_sync_enabled() {
+                eprintln!(
+                    "[pe_vm] sync CreateSemaphore existing handle=0x{existing:08X} initial={initial_count} max={max_count} name={name:?} eip=0x{:08X}",
+                    vm.eip()
+                );
+            }
+            return existing;
+        }
+    }
+    let handle = alloc_semaphore_handle(vm);
+    vm.semaphore_handles.insert(
+        handle,
+        SemaphoreHandle {
+            count: initial_count,
+            max: max_count,
+            name,
+        },
+    );
+    vm.set_last_error(0);
+    if trace_sync_enabled() {
+        let name = vm
+            .semaphore_handles
+            .get(&handle)
+            .and_then(|sem| sem.name.as_deref())
+            .unwrap_or("");
+        eprintln!(
+            "[pe_vm] sync CreateSemaphore handle=0x{handle:08X} initial={initial_count} max={max_count} name={name:?} eip=0x{:08X}",
+            vm.eip()
+        );
+    }
+    handle
 }
 
 fn create_event_common(
@@ -146,6 +208,70 @@ fn create_event_ex_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     create_event_common(vm, manual_reset, initial_state, name)
 }
 
+fn create_semaphore_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_attrs, initial, max_count, name_ptr) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    let name = if name_ptr == 0 {
+        None
+    } else {
+        let text = read_str_arg!(vm, name_ptr);
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    };
+    create_semaphore_common(vm, initial as i32, max_count as i32, name)
+}
+
+fn create_semaphore_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_attrs, initial, max_count, name_ptr) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    let name = if name_ptr == 0 {
+        None
+    } else {
+        let text = read_wide_or_utf16le_str!(vm, name_ptr);
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    };
+    create_semaphore_common(vm, initial as i32, max_count as i32, name)
+}
+
+fn create_semaphore_ex_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_attrs, initial, max_count, name_ptr, _flags, _access) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32, u32);
+    let name = if name_ptr == 0 {
+        None
+    } else {
+        let text = read_str_arg!(vm, name_ptr);
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    };
+    create_semaphore_common(vm, initial as i32, max_count as i32, name)
+}
+
+fn create_semaphore_ex_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_attrs, initial, max_count, name_ptr, _flags, _access) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32, u32);
+    let name = if name_ptr == 0 {
+        None
+    } else {
+        let text = read_wide_or_utf16le_str!(vm, name_ptr);
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    };
+    create_semaphore_common(vm, initial as i32, max_count as i32, name)
+}
+
 fn create_waitable_timer_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (_attrs, manual_reset, name_ptr) = vm_args!(vm, stack_ptr; u32, u32, u32);
     let name = if name_ptr != 0 {
@@ -222,6 +348,102 @@ fn open_event_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
         }
         0
     }
+}
+
+fn open_semaphore_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_access, _inherit, name_ptr) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    if name_ptr == 0 {
+        vm.set_last_error(ERROR_FILE_NOT_FOUND);
+        trace_sync(vm, "OpenSemaphoreA name_ptr=0 -> not_found");
+        return 0;
+    }
+    let name = read_str_arg!(vm, name_ptr);
+    if let Some(handle) = find_semaphore_by_name(vm, &name) {
+        vm.set_last_error(0);
+        if trace_sync_enabled() {
+            eprintln!(
+                "[pe_vm] sync OpenSemaphoreA name={name:?} handle=0x{handle:08X} eip=0x{:08X}",
+                vm.eip()
+            );
+        }
+        handle
+    } else {
+        vm.set_last_error(ERROR_FILE_NOT_FOUND);
+        if trace_sync_enabled() {
+            eprintln!(
+                "[pe_vm] sync OpenSemaphoreA name={name:?} not_found eip=0x{:08X}",
+                vm.eip()
+            );
+        }
+        0
+    }
+}
+
+fn open_semaphore_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_access, _inherit, name_ptr) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    if name_ptr == 0 {
+        vm.set_last_error(ERROR_FILE_NOT_FOUND);
+        trace_sync(vm, "OpenSemaphoreW name_ptr=0 -> not_found");
+        return 0;
+    }
+    let name = read_wide_or_utf16le_str!(vm, name_ptr);
+    if let Some(handle) = find_semaphore_by_name(vm, &name) {
+        vm.set_last_error(0);
+        if trace_sync_enabled() {
+            eprintln!(
+                "[pe_vm] sync OpenSemaphoreW name={name:?} handle=0x{handle:08X} eip=0x{:08X}",
+                vm.eip()
+            );
+        }
+        handle
+    } else {
+        vm.set_last_error(ERROR_FILE_NOT_FOUND);
+        if trace_sync_enabled() {
+            eprintln!(
+                "[pe_vm] sync OpenSemaphoreW name={name:?} not_found eip=0x{:08X}",
+                vm.eip()
+            );
+        }
+        0
+    }
+}
+
+fn release_semaphore(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (handle, release_count, previous_ptr) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    let release_count = release_count as i32;
+    if release_count <= 0 {
+        vm.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let (prev, new_count, max) = match vm.semaphore_handles.get(&handle) {
+        Some(semaphore) => (
+            semaphore.count,
+            semaphore.count.saturating_add(release_count),
+            semaphore.max,
+        ),
+        None => {
+            vm.set_last_error(6);
+            return 0;
+        }
+    };
+    if new_count > max {
+        vm.set_last_error(ERROR_TOO_MANY_POSTS);
+        return 0;
+    }
+    if let Some(semaphore) = vm.semaphore_handles.get_mut(&handle) {
+        semaphore.count = new_count;
+    }
+    if previous_ptr != 0 {
+        let _ = vm.write_u32(previous_ptr, prev as u32);
+    }
+    vm.set_last_error(0);
+    if trace_sync_enabled() {
+        eprintln!(
+            "[pe_vm] sync ReleaseSemaphore handle=0x{handle:08X} release={release_count} prev={prev} new={new_count} eip=0x{:08X}",
+            vm.eip()
+        );
+    }
+    1
 }
 
 fn set_event(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -312,6 +534,7 @@ fn pulse_event(vm: &mut Vm, stack_ptr: u32) -> u32 {
 // Offset 20: SpinCount (ULONG_PTR)
 const CS_LOCK_COUNT_OFFSET: u32 = 4;
 const CS_RECURSION_COUNT_OFFSET: u32 = 8;
+const CS_OWNING_THREAD_OFFSET: u32 = 12;
 
 /// InitializeCriticalSection - Initialize a critical section object.
 /// void InitializeCriticalSection(LPCRITICAL_SECTION lpCriticalSection);
@@ -323,6 +546,7 @@ fn initialize_critical_section(vm: &mut Vm, stack_ptr: u32) -> u32 {
         let _ = vm.write_u32(cs_ptr + CS_LOCK_COUNT_OFFSET, (-1i32) as u32);
         // Set RecursionCount to 0
         let _ = vm.write_u32(cs_ptr + CS_RECURSION_COUNT_OFFSET, 0);
+        let _ = vm.write_u32(cs_ptr + CS_OWNING_THREAD_OFFSET, 0);
     }
     0 // void return
 }
@@ -335,6 +559,7 @@ fn initialize_critical_section_and_spin_count(vm: &mut Vm, stack_ptr: u32) -> u3
     if cs_ptr != 0 {
         let _ = vm.write_u32(cs_ptr + CS_LOCK_COUNT_OFFSET, (-1i32) as u32);
         let _ = vm.write_u32(cs_ptr + CS_RECURSION_COUNT_OFFSET, 0);
+        let _ = vm.write_u32(cs_ptr + CS_OWNING_THREAD_OFFSET, 0);
     }
     1 // TRUE - success
 }
@@ -346,6 +571,7 @@ fn initialize_critical_section_ex(vm: &mut Vm, stack_ptr: u32) -> u32 {
     if cs_ptr != 0 {
         let _ = vm.write_u32(cs_ptr + CS_LOCK_COUNT_OFFSET, (-1i32) as u32);
         let _ = vm.write_u32(cs_ptr + CS_RECURSION_COUNT_OFFSET, 0);
+        let _ = vm.write_u32(cs_ptr + CS_OWNING_THREAD_OFFSET, 0);
     }
     1 // TRUE - success
 }
@@ -355,20 +581,33 @@ fn initialize_critical_section_ex(vm: &mut Vm, stack_ptr: u32) -> u32 {
 fn enter_critical_section(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let cs_ptr = vm.read_u32(stack_ptr + 4).unwrap_or(0);
     if cs_ptr != 0 {
-        // In single-threaded VM, just increment recursion count
-        let recursion = vm.read_u32(cs_ptr + CS_RECURSION_COUNT_OFFSET).unwrap_or(0);
-        let _ = vm.write_u32(
-            cs_ptr + CS_RECURSION_COUNT_OFFSET,
-            recursion.wrapping_add(1),
-        );
-        // Increment lock count (from -1 to 0, or higher if recursive)
-        let lock_count = vm
-            .read_u32(cs_ptr + CS_LOCK_COUNT_OFFSET)
-            .unwrap_or((-1i32) as u32) as i32;
-        let _ = vm.write_u32(
-            cs_ptr + CS_LOCK_COUNT_OFFSET,
-            lock_count.wrapping_add(1) as u32,
-        );
+        let tid = vm.thread_id();
+        loop {
+            let owner = vm.read_u32(cs_ptr + CS_OWNING_THREAD_OFFSET).unwrap_or(0);
+            if owner == 0 || owner == tid {
+                let recursion = vm.read_u32(cs_ptr + CS_RECURSION_COUNT_OFFSET).unwrap_or(0);
+                let _ = vm.write_u32(
+                    cs_ptr + CS_RECURSION_COUNT_OFFSET,
+                    recursion.wrapping_add(1),
+                );
+                let lock_count = vm
+                    .read_u32(cs_ptr + CS_LOCK_COUNT_OFFSET)
+                    .unwrap_or((-1i32) as u32) as i32;
+                let _ = vm.write_u32(
+                    cs_ptr + CS_LOCK_COUNT_OFFSET,
+                    lock_count.wrapping_add(1) as u32,
+                );
+                let _ = vm.write_u32(cs_ptr + CS_OWNING_THREAD_OFFSET, tid);
+                break;
+            }
+            if vm.scheduler_active {
+                let _ = vm.run_pending_threads_allow_nested();
+            } else {
+                let _ = vm.run_pending_threads();
+            }
+            vm.pump_timers();
+            std::thread::yield_now();
+        }
     }
     0 // void return
 }
@@ -378,7 +617,11 @@ fn enter_critical_section(vm: &mut Vm, stack_ptr: u32) -> u32 {
 fn try_enter_critical_section(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let cs_ptr = vm.read_u32(stack_ptr + 4).unwrap_or(0);
     if cs_ptr != 0 {
-        // In single-threaded VM, always succeeds
+        let tid = vm.thread_id();
+        let owner = vm.read_u32(cs_ptr + CS_OWNING_THREAD_OFFSET).unwrap_or(0);
+        if owner != 0 && owner != tid {
+            return 0;
+        }
         let recursion = vm.read_u32(cs_ptr + CS_RECURSION_COUNT_OFFSET).unwrap_or(0);
         let _ = vm.write_u32(
             cs_ptr + CS_RECURSION_COUNT_OFFSET,
@@ -391,8 +634,10 @@ fn try_enter_critical_section(vm: &mut Vm, stack_ptr: u32) -> u32 {
             cs_ptr + CS_LOCK_COUNT_OFFSET,
             lock_count.wrapping_add(1) as u32,
         );
+        let _ = vm.write_u32(cs_ptr + CS_OWNING_THREAD_OFFSET, tid);
+        return 1;
     }
-    1 // TRUE - successfully entered
+    0
 }
 
 /// LeaveCriticalSection - Leave a critical section.
@@ -411,6 +656,10 @@ fn leave_critical_section(vm: &mut Vm, stack_ptr: u32) -> u32 {
             cs_ptr + CS_LOCK_COUNT_OFFSET,
             lock_count.wrapping_sub(1) as u32,
         );
+        if recursion <= 1 {
+            let _ = vm.write_u32(cs_ptr + CS_OWNING_THREAD_OFFSET, 0);
+            let _ = vm.write_u32(cs_ptr + CS_LOCK_COUNT_OFFSET, (-1i32) as u32);
+        }
     }
     0 // void return
 }
@@ -444,13 +693,6 @@ define_stub_fn!(DLL_NAME, create_mutex_ex_w, 1);
 define_stub_fn!(DLL_NAME, open_mutex_a, 1);
 define_stub_fn!(DLL_NAME, open_mutex_w, 1);
 define_stub_fn!(DLL_NAME, release_mutex, 1);
-define_stub_fn!(DLL_NAME, create_semaphore_a, 1);
-define_stub_fn!(DLL_NAME, create_semaphore_w, 1);
-define_stub_fn!(DLL_NAME, create_semaphore_ex_a, 1);
-define_stub_fn!(DLL_NAME, create_semaphore_ex_w, 1);
-define_stub_fn!(DLL_NAME, open_semaphore_a, 1);
-define_stub_fn!(DLL_NAME, open_semaphore_w, 1);
-define_stub_fn!(DLL_NAME, release_semaphore, 1);
 // OpenEvent/ResetEvent/PulseEvent implemented above.
 
 // SRW locks and condition variables
@@ -467,31 +709,104 @@ define_stub_fn!(DLL_NAME, wake_all_condition_variable, 0);
 define_stub_fn!(DLL_NAME, sleep_condition_variable_cs, 1);
 define_stub_fn!(DLL_NAME, sleep_condition_variable_srw, 1);
 
-// Init once
-define_stub_fn!(DLL_NAME, init_once_begin_initialize, 1);
-define_stub_fn!(DLL_NAME, init_once_complete, 1);
-define_stub_fn!(DLL_NAME, init_once_execute_once, 1);
+// Init once implemented below.
+
+fn init_once_begin_initialize(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (init_once_ptr, _flags, pending_ptr, context_ptr) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    if init_once_ptr == 0 {
+        return 0;
+    }
+    let context = vm.init_once.get(&init_once_ptr).copied().unwrap_or(0);
+    let pending = if vm.init_once.contains_key(&init_once_ptr) {
+        0u32
+    } else {
+        1u32
+    };
+    if pending_ptr != 0 {
+        let _ = vm.write_u32(pending_ptr, pending);
+    }
+    if context_ptr != 0 {
+        let _ = vm.write_u32(context_ptr, context);
+    }
+    1
+}
+
+fn init_once_complete(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (init_once_ptr, _flags, context) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    if init_once_ptr == 0 {
+        return 0;
+    }
+    vm.init_once.insert(init_once_ptr, context);
+    1
+}
+
+fn init_once_execute_once(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (init_once_ptr, init_fn, param, context_ptr) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    if init_once_ptr == 0 || init_fn == 0 {
+        return 0;
+    }
+    if let Some(context) = vm.init_once.get(&init_once_ptr).copied() {
+        if context_ptr != 0 {
+            let _ = vm.write_u32(context_ptr, context);
+        }
+        return 1;
+    }
+    let args = [
+        Value::U32(init_once_ptr),
+        Value::U32(param),
+        Value::U32(context_ptr),
+    ];
+    let result = vm.execute_at_with_stack(init_fn, &args).unwrap_or(0);
+    if result != 0 {
+        let context = if context_ptr != 0 {
+            vm.read_u32(context_ptr).unwrap_or(0)
+        } else {
+            0
+        };
+        vm.init_once.insert(init_once_ptr, context);
+        return 1;
+    }
+    0
+}
 
 fn create_timer_queue(vm: &mut Vm, _stack_ptr: u32) -> u32 {
     alloc_wait_handle(vm)
 }
 
 fn create_timer_queue_timer(vm: &mut Vm, stack_ptr: u32) -> u32 {
-    let (timer_ptr, _queue, _callback, _param, _due, _period, _flags) =
+    let (timer_ptr, _queue, callback, param, due, period, flags) =
         vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32, u32, u32);
+    let handle = alloc_wait_handle(vm);
+    if let Some(event) = vm.event_handles.get_mut(&handle) {
+        event.signaled = false;
+        event.manual_reset = true;
+    }
+    vm.register_timer_queue_timer(handle, callback, param, due, period, flags);
     if timer_ptr != 0 {
-        let handle = alloc_wait_handle(vm);
         let _ = vm.write_u32(timer_ptr, handle);
+    }
+    if due == 0 {
+        vm.pump_timers();
     }
     1
 }
 
-fn change_timer_queue_timer(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    1
+fn change_timer_queue_timer(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_queue, timer, due, period) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    vm.change_timer_queue_timer(timer, due, period) as u32
 }
 
-fn delete_timer_queue_timer(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    1
+fn delete_timer_queue_timer(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_queue, timer, completion_event) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    let removed = vm.delete_timer_queue_timer(timer);
+    if completion_event != 0 {
+        if let Some(event) = vm.event_handles.get_mut(&completion_event) {
+            event.signaled = true;
+        }
+    }
+    removed as u32
 }
 
 fn register_wait_for_single_object(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -875,21 +1190,31 @@ pub fn register(vm: &mut Vm) {
 // These have actual implementation (run_pending_threads)
 fn wait_for_single_object(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (handle, timeout) = vm_args!(vm, stack_ptr; u32, u32);
-    let check_event = |vm: &mut Vm| -> Option<bool> {
-        let event = vm.event_handles.get_mut(&handle)?;
-        if event.signaled {
-            if !event.manual_reset {
-                event.signaled = false;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    let tid = vm.thread_id();
+    let check_handle = |vm: &mut Vm| -> Option<bool> {
+        if let Some(event) = vm.event_handles.get_mut(&handle) {
+            if event.signaled {
+                if !event.manual_reset {
+                    event.signaled = false;
+                }
+                return Some(true);
             }
-            Some(true)
-        } else {
-            Some(false)
+            return Some(false);
         }
+        if let Some(semaphore) = vm.semaphore_handles.get_mut(&handle) {
+            if semaphore.count > 0 {
+                semaphore.count -= 1;
+                return Some(true);
+            }
+            return Some(false);
+        }
+        None
     };
 
-    let observed = check_event(vm);
-    let mut observed_after = None;
-    if let Some(signaled) = observed {
+    let observed = check_handle(vm);
+    vm.set_thread_waiting(tid, true);
+    let result = if let Some(signaled) = observed {
         if signaled {
             if trace_sync_enabled() {
                 eprintln!(
@@ -897,59 +1222,70 @@ fn wait_for_single_object(vm: &mut Vm, stack_ptr: u32) -> u32 {
                     vm.eip()
                 );
             }
-            return WAIT_OBJECT_0;
-        }
-        if timeout == 0 {
+            WAIT_OBJECT_0
+        } else if timeout == 0 {
             if trace_sync_enabled() {
                 eprintln!(
                     "[pe_vm] sync WaitForSingleObject handle=0x{handle:08X} timeout=0x{timeout:08X} result=WAIT_TIMEOUT observed={observed:?} eip=0x{:08X}",
                     vm.eip()
                 );
             }
-            return WAIT_TIMEOUT;
-        }
-        let _ = vm.run_pending_threads();
-        if let Some(signaled) = check_event(vm) {
-            observed_after = Some(signaled);
-            let result = if signaled { WAIT_OBJECT_0 } else { WAIT_TIMEOUT };
-            if result == WAIT_TIMEOUT {
-                advance_tick_count(timeout as u64);
-            }
-            if trace_sync_enabled() {
-                let result_label = if result == WAIT_OBJECT_0 {
-                    "WAIT_OBJECT_0"
+            WAIT_TIMEOUT
+        } else {
+            let start = crate::vm::windows::kernel32::tick_count_millis();
+            loop {
+                vm.pump_timers();
+                let _ = vm.run_pending_threads_allow_nested();
+                if let Some(signaled) = check_handle(vm) {
+                    if signaled {
+                        if trace_sync_enabled() {
+                            eprintln!(
+                                "[pe_vm] sync WaitForSingleObject handle=0x{handle:08X} timeout=0x{timeout:08X} result=WAIT_OBJECT_0 eip=0x{:08X}",
+                                vm.eip()
+                            );
+                        }
+                        break WAIT_OBJECT_0;
+                    }
                 } else {
-                    "WAIT_TIMEOUT"
-                };
-                eprintln!(
-                    "[pe_vm] sync WaitForSingleObject handle=0x{handle:08X} timeout=0x{timeout:08X} result={result_label} observed={observed:?} observed_after={observed_after:?} eip=0x{:08X}",
-                    vm.eip()
-                );
+                    if trace_sync_enabled() {
+                        eprintln!(
+                            "[pe_vm] sync WaitForSingleObject handle=0x{handle:08X} timeout=0x{timeout:08X} result=WAIT_OBJECT_0 (missing_handle) eip=0x{:08X}",
+                            vm.eip()
+                        );
+                    }
+                    break WAIT_OBJECT_0;
+                }
+                if timeout != INFINITE {
+                    let now = crate::vm::windows::kernel32::tick_count_millis();
+                    if now.saturating_sub(start) >= timeout as u64 {
+                        if trace_sync_enabled() {
+                            eprintln!(
+                                "[pe_vm] sync WaitForSingleObject handle=0x{handle:08X} timeout=0x{timeout:08X} result=WAIT_TIMEOUT eip=0x{:08X}",
+                                vm.eip()
+                            );
+                        }
+                        break WAIT_TIMEOUT;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
             }
-            return result;
         }
+    } else {
         if trace_sync_enabled() {
             eprintln!(
-                "[pe_vm] sync WaitForSingleObject handle=0x{handle:08X} timeout=0x{timeout:08X} result=WAIT_TIMEOUT observed={observed:?} observed_after={observed_after:?} eip=0x{:08X}",
+                "[pe_vm] sync WaitForSingleObject handle=0x{handle:08X} timeout=0x{timeout:08X} result=WAIT_OBJECT_0 (missing_handle) eip=0x{:08X}",
                 vm.eip()
             );
         }
-        advance_tick_count(timeout as u64);
-        return WAIT_TIMEOUT;
-    }
-
-    let _ = vm.run_pending_threads();
-    if trace_sync_enabled() {
-        eprintln!(
-            "[pe_vm] sync WaitForSingleObject handle=0x{handle:08X} timeout=0x{timeout:08X} result=WAIT_OBJECT_0 (missing_handle) eip=0x{:08X}",
-            vm.eip()
-        );
-    }
-    WAIT_OBJECT_0
+        WAIT_OBJECT_0
+    };
+    vm.set_thread_waiting(tid, false);
+    result
 }
 
 fn sleep(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (millis,) = vm_args!(vm, stack_ptr; u32);
+    let tid = vm.thread_id();
     if trace_sync_enabled() {
         eprintln!(
             "[pe_vm] sync Sleep ms={millis} eip=0x{:08X}",
@@ -957,12 +1293,16 @@ fn sleep(vm: &mut Vm, stack_ptr: u32) -> u32 {
         );
     }
     advance_tick_count(millis as u64);
-    let _ = vm.run_pending_threads();
+    vm.pump_timers();
+    vm.set_thread_waiting(tid, true);
+    let _ = vm.run_pending_threads_allow_nested();
+    vm.set_thread_waiting(tid, false);
     0
 }
 
 fn wait_for_multiple_objects(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (count, handles_ptr, wait_all, timeout) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    const INFINITE: u32 = 0xFFFF_FFFF;
     if count == 0 || handles_ptr == 0 {
         if trace_sync_enabled() {
             eprintln!(
@@ -973,6 +1313,7 @@ fn wait_for_multiple_objects(vm: &mut Vm, stack_ptr: u32) -> u32 {
         return WAIT_FAILED;
     }
     let wait_all = wait_all != 0;
+    let tid = vm.thread_id();
 
     let check_wait = |vm: &mut Vm| -> Option<u32> {
         let mut found_index = None;
@@ -989,8 +1330,20 @@ fn wait_for_multiple_objects(vm: &mut Vm, stack_ptr: u32) -> u32 {
                 } else {
                     all_signaled = false;
                 }
-            } else {
-                all_signaled = false;
+                continue;
+            }
+            if let Some(semaphore) = vm.semaphore_handles.get(&handle) {
+                if semaphore.count > 0 {
+                    if found_index.is_none() {
+                        found_index = Some(index);
+                    }
+                } else {
+                    all_signaled = false;
+                }
+                continue;
+            }
+            if found_index.is_none() {
+                found_index = Some(index);
             }
         }
 
@@ -1006,6 +1359,10 @@ fn wait_for_multiple_objects(vm: &mut Vm, stack_ptr: u32) -> u32 {
                     if event.signaled && !event.manual_reset {
                         event.signaled = false;
                     }
+                } else if let Some(semaphore) = vm.semaphore_handles.get_mut(&handle) {
+                    if semaphore.count > 0 {
+                        semaphore.count -= 1;
+                    }
                 }
             }
             return Some(WAIT_OBJECT_0);
@@ -1018,6 +1375,10 @@ fn wait_for_multiple_objects(vm: &mut Vm, stack_ptr: u32) -> u32 {
             if let Some(event) = vm.event_handles.get_mut(&handle) {
                 if !event.manual_reset {
                     event.signaled = false;
+                }
+            } else if let Some(semaphore) = vm.semaphore_handles.get_mut(&handle) {
+                if semaphore.count > 0 {
+                    semaphore.count -= 1;
                 }
             }
             return Some(WAIT_OBJECT_0.wrapping_add(index));
@@ -1043,24 +1404,38 @@ fn wait_for_multiple_objects(vm: &mut Vm, stack_ptr: u32) -> u32 {
         }
         return WAIT_TIMEOUT;
     }
-    let _ = vm.run_pending_threads();
-    if let Some(result) = check_wait(vm) {
-        if trace_sync_enabled() {
-            eprintln!(
-                "[pe_vm] sync WaitForMultipleObjects count={count} wait_all={wait_all} timeout=0x{timeout:08X} result=0x{result:08X} eip=0x{:08X}",
-                vm.eip()
-            );
+    vm.set_thread_waiting(tid, true);
+    let result = {
+        let start = crate::vm::windows::kernel32::tick_count_millis();
+        loop {
+            vm.pump_timers();
+            let _ = vm.run_pending_threads_allow_nested();
+            if let Some(result) = check_wait(vm) {
+                if trace_sync_enabled() {
+                    eprintln!(
+                        "[pe_vm] sync WaitForMultipleObjects count={count} wait_all={wait_all} timeout=0x{timeout:08X} result=0x{result:08X} eip=0x{:08X}",
+                        vm.eip()
+                    );
+                }
+                break result;
+            }
+            if timeout != INFINITE {
+                let now = crate::vm::windows::kernel32::tick_count_millis();
+                if now.saturating_sub(start) >= timeout as u64 {
+                    if trace_sync_enabled() {
+                        eprintln!(
+                            "[pe_vm] sync WaitForMultipleObjects count={count} wait_all={wait_all} timeout=0x{timeout:08X} result=WAIT_TIMEOUT eip=0x{:08X}",
+                            vm.eip()
+                        );
+                    }
+                    break WAIT_TIMEOUT;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
-        return result;
-    }
-    if trace_sync_enabled() {
-        eprintln!(
-            "[pe_vm] sync WaitForMultipleObjects count={count} wait_all={wait_all} timeout=0x{timeout:08X} result=WAIT_TIMEOUT eip=0x{:08X}",
-            vm.eip()
-        );
-    }
-    advance_tick_count(timeout as u64);
-    WAIT_TIMEOUT
+    };
+    vm.set_thread_waiting(tid, false);
+    result
 }
 
 fn wait_for_multiple_objects_ex(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -1077,11 +1452,14 @@ fn signal_object_and_wait(vm: &mut Vm, stack_ptr: u32) -> u32 {
     if let Some(event) = vm.event_handles.get_mut(&signal_handle) {
         event.signaled = true;
     }
-    let _ = vm.run_pending_threads();
+    let _ = vm.run_pending_threads_allow_nested();
     WAIT_OBJECT_0
 }
 
 fn sleep_ex(vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    let _ = vm.run_pending_threads();
+    let tid = vm.thread_id();
+    vm.set_thread_waiting(tid, true);
+    let _ = vm.run_pending_threads_allow_nested();
+    vm.set_thread_waiting(tid, false);
     0
 }

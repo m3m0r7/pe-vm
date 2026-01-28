@@ -186,6 +186,72 @@ pub fn register(vm: &mut Vm) {
         crate::vm::stdcall_args(3),
         create_stream_on_hglobal,
     );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "CoCreateGuid",
+        crate::vm::stdcall_args(1),
+        co_create_guid,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "CoGetMalloc",
+        crate::vm::stdcall_args(2),
+        co_get_malloc,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "CoLockObjectExternal",
+        crate::vm::stdcall_args(3),
+        co_lock_object_external,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "DoDragDrop",
+        crate::vm::stdcall_args(4),
+        do_drag_drop,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "OleFlushClipboard",
+        crate::vm::stdcall_args(0),
+        ole_flush_clipboard,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "OleGetClipboard",
+        crate::vm::stdcall_args(1),
+        ole_get_clipboard,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "OleIsCurrentClipboard",
+        crate::vm::stdcall_args(1),
+        ole_is_current_clipboard,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "OleSetClipboard",
+        crate::vm::stdcall_args(1),
+        ole_set_clipboard,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "RegisterDragDrop",
+        crate::vm::stdcall_args(2),
+        register_drag_drop,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "ReleaseStgMedium",
+        crate::vm::stdcall_args(1),
+        release_stg_medium,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "RevokeDragDrop",
+        crate::vm::stdcall_args(1),
+        revoke_drag_drop,
+    );
 }
 
 // CLSIDFromString(lpsz, pclsid)
@@ -569,6 +635,101 @@ fn ole_reg_enum_verbs(vm: &mut Vm, stack_ptr: u32) -> u32 {
 // CreateStreamOnHGlobal(...)
 fn create_stream_on_hglobal(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     stream::create_stream_on_hglobal(_vm, _stack_ptr)
+}
+
+fn co_create_guid(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (guid_ptr,) = vm_args!(vm, stack_ptr; u32);
+    if guid_ptr == 0 {
+        return E_INVALIDARG;
+    }
+    let bytes = next_guid_bytes();
+    for (idx, byte) in bytes.iter().enumerate() {
+        let _ = vm.write_u8(guid_ptr + idx as u32, *byte);
+    }
+    S_OK
+}
+
+fn co_get_malloc(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_ctx, out_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    if out_ptr != 0 {
+        let _ = vm.write_u32(out_ptr, 0);
+    }
+    S_OK
+}
+
+fn co_lock_object_external(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (_unk, _lock, _last_release) = vm_args!(_vm, _stack_ptr; u32, u32, u32);
+    S_OK
+}
+
+fn do_drag_drop(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_data, _source, _ok_effects, effect_ptr) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    if effect_ptr != 0 {
+        let _ = vm.write_u32(effect_ptr, 0);
+    }
+    S_OK
+}
+
+fn ole_flush_clipboard(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    S_OK
+}
+
+fn ole_get_clipboard(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (out_ptr,) = vm_args!(vm, stack_ptr; u32);
+    if out_ptr != 0 {
+        let _ = vm.write_u32(out_ptr, 0);
+    }
+    S_OK
+}
+
+fn ole_is_current_clipboard(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (_data,) = vm_args!(_vm, _stack_ptr; u32);
+    S_OK
+}
+
+fn ole_set_clipboard(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (_data,) = vm_args!(_vm, _stack_ptr; u32);
+    S_OK
+}
+
+fn register_drag_drop(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (_hwnd, _target) = vm_args!(_vm, _stack_ptr; u32, u32);
+    S_OK
+}
+
+fn release_stg_medium(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (_medium,) = vm_args!(_vm, _stack_ptr; u32);
+    0
+}
+
+fn revoke_drag_drop(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (_hwnd,) = vm_args!(_vm, _stack_ptr; u32);
+    S_OK
+}
+
+use std::sync::{Mutex, OnceLock};
+
+fn next_guid_bytes() -> [u8; 16] {
+    static STATE: OnceLock<Mutex<u64>> = OnceLock::new();
+    let mut guard = STATE
+        .get_or_init(|| {
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64;
+            Mutex::new(seed ^ 0xDEAD_BEEF_CAFE_BABE)
+        })
+        .lock()
+        .expect("guid rng");
+    let mut out = [0u8; 16];
+    for chunk in out.chunks_mut(8) {
+        *guard ^= *guard << 13;
+        *guard ^= *guard >> 7;
+        *guard ^= *guard << 17;
+        let value = *guard;
+        chunk.copy_from_slice(&value.to_le_bytes());
+    }
+    out
 }
 
 // Read a null-terminated UTF-16 string.

@@ -156,7 +156,21 @@ fn register_event_source_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     handle
 }
 
+fn register_event_source_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_server, _source) = vm_args!(vm, stack_ptr; u32, u32);
+    let handle = alloc_fake_handle(vm);
+    vm.set_last_error(0);
+    handle
+}
+
 fn report_event_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_handle, _type, _category, _event_id, _user_sid, _num_strings, _data_size, _strings, _data) =
+        vm_args!(vm, stack_ptr; u32, u16, u16, u32, u32, u16, u32, u32, u32);
+    vm.set_last_error(0);
+    1
+}
+
+fn report_event_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (_handle, _type, _category, _event_id, _user_sid, _num_strings, _data_size, _strings, _data) =
         vm_args!(vm, stack_ptr; u32, u16, u16, u32, u32, u16, u32, u32, u32);
     vm.set_last_error(0);
@@ -309,9 +323,21 @@ pub fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         DLL_NAME,
+        "RegisterEventSourceW",
+        crate::vm::stdcall_args(2),
+        register_event_source_w,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
         "ReportEventA",
         crate::vm::stdcall_args(9),
         report_event_a,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "ReportEventW",
+        crate::vm::stdcall_args(9),
+        report_event_w,
     );
     vm.register_import_stdcall(
         DLL_NAME,

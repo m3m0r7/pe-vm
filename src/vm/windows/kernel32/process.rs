@@ -4,7 +4,17 @@ use crate::vm::windows::kernel32::DLL_NAME;
 use crate::vm::Vm;
 use crate::vm::state::EventHandle;
 
-define_stub_fn!(DLL_NAME, exit_process, 0);
+fn exit_process(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (exit_code,) = vm_args!(vm, stack_ptr; u32);
+    if std::env::var("PE_VM_TRACE_IMPORTS").is_ok() {
+        eprintln!(
+            "[pe_vm] ExitProcess code={exit_code} at eip=0x{:08X}",
+            vm.eip()
+        );
+    }
+    let _ = vm.write_u32(stack_ptr, 0);
+    exit_code
+}
 
 pub fn register(vm: &mut Vm) {
     vm.register_import_stdcall(
@@ -60,6 +70,18 @@ pub fn register(vm: &mut Vm) {
         "GetSystemInfo",
         crate::vm::stdcall_args(1),
         get_system_info,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "GetNativeSystemInfo",
+        crate::vm::stdcall_args(1),
+        get_native_system_info,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "IsWow64Process",
+        crate::vm::stdcall_args(2),
+        is_wow64_process,
     );
     vm.register_import_stdcall(
         DLL_NAME,
@@ -123,6 +145,12 @@ pub fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         DLL_NAME,
+        "ReadProcessMemory",
+        crate::vm::stdcall_args(5),
+        read_process_memory,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
         "ProcessIdToSessionId",
         crate::vm::stdcall_args(2),
         process_id_to_session_id,
@@ -169,14 +197,12 @@ fn is_debugger_present(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     0
 }
 
-fn get_current_process_id(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    // Returns a fixed process ID for the emulated process.
-    1
+fn get_current_process_id(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    vm.process_id()
 }
 
-fn get_current_thread_id(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    // Returns a fixed thread ID for the main thread.
-    1
+fn get_current_thread_id(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    vm.thread_id()
 }
 
 fn alloc_signaled_event(vm: &mut Vm) -> u32 {
@@ -328,6 +354,26 @@ fn open_process(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let handle = alloc_signaled_event(vm);
     vm.set_last_error(0);
     handle
+}
+
+fn read_process_memory(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_process, base_ptr, buffer_ptr, size, read_ptr) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    if base_ptr == 0 || buffer_ptr == 0 {
+        if read_ptr != 0 {
+            let _ = vm.write_u32(read_ptr, 0);
+        }
+        return 0;
+    }
+    let size = size as usize;
+    for offset in 0..size {
+        let byte = vm.read_u8(base_ptr.wrapping_add(offset as u32)).unwrap_or(0);
+        let _ = vm.write_u8(buffer_ptr.wrapping_add(offset as u32), byte);
+    }
+    if read_ptr != 0 {
+        let _ = vm.write_u32(read_ptr, size as u32);
+    }
+    1
 }
 
 fn process_id_to_session_id(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -487,4 +533,17 @@ fn get_system_info(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let _ = vm.write_u16(info_ptr + 32, 6);
     let _ = vm.write_u16(info_ptr + 34, 0);
     0
+}
+
+fn get_native_system_info(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    get_system_info(vm, stack_ptr)
+}
+
+fn is_wow64_process(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_handle, wow64_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    if wow64_ptr != 0 {
+        let _ = vm.write_u32(wow64_ptr, 0);
+    }
+    vm.set_last_error(0);
+    1
 }

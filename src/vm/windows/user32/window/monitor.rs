@@ -48,9 +48,31 @@ pub(super) fn get_monitor_info_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
 
 pub(super) fn get_system_metrics(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (index,) = vm_args!(vm, stack_ptr; u32);
+    // Provide sensible defaults for common metrics so GUI frameworks initialize.
     match index {
-        0 => 1024,
-        1 => 768,
+        0 => 1024, // SM_CXSCREEN
+        1 => 768,  // SM_CYSCREEN
+        7 => 4,    // SM_CXDLGFRAME
+        8 => 4,    // SM_CYDLGFRAME
+        11 => 32,  // SM_CXICON
+        12 => 32,  // SM_CYICON
+        13 => 32,  // SM_CXCURSOR
+        14 => 32,  // SM_CYCURSOR
+        19 => 1,   // SM_MOUSEPRESENT
+        23 => 0,   // SM_SWAPBUTTON
+        32 => 4,   // SM_CXFRAME
+        33 => 4,   // SM_CYFRAME
+        43 => 3,   // SM_CMOUSEBUTTONS
+        49 => 16,  // SM_CXSMICON
+        50 => 16,  // SM_CYSMICON
+        75 => 1,   // SM_MOUSEWHEELPRESENT
+        76 => 0,   // SM_XVIRTUALSCREEN
+        77 => 0,   // SM_YVIRTUALSCREEN
+        78 => 1024, // SM_CXVIRTUALSCREEN
+        79 => 768,  // SM_CYVIRTUALSCREEN
+        80 => 1,    // SM_CMONITORS
+        81 => 1,    // SM_SAMEDISPLAYFORMAT
+        92 => 0,    // SM_CXPADDEDBORDER
         _ => 0,
     }
 }

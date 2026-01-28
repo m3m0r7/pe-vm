@@ -14,21 +14,11 @@ pub(super) fn register(vm: &mut Vm) {
 }
 
 fn get_tick_count(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    let start = TICK_START.get_or_init(Instant::now);
-    let offset = TICK_OFFSET_MS.load(Ordering::Relaxed);
-    start
-        .elapsed()
-        .as_millis()
-        .saturating_add(offset as u128) as u32
+    tick_count_millis() as u32
 }
 
 fn get_tick_count64(vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    let start = TICK_START.get_or_init(Instant::now);
-    let offset = TICK_OFFSET_MS.load(Ordering::Relaxed);
-    let millis = start
-        .elapsed()
-        .as_millis()
-        .saturating_add(offset as u128) as u64;
+    let millis = tick_count_millis();
     let low = millis as u32;
     let high = (millis >> 32) as u32;
     vm.set_reg32(REG_EDX, high);
@@ -42,4 +32,13 @@ pub(crate) fn advance_tick_count(ms: u64) {
     if ms > 0 {
         TICK_OFFSET_MS.fetch_add(ms, Ordering::Relaxed);
     }
+}
+
+pub(crate) fn tick_count_millis() -> u64 {
+    let start = TICK_START.get_or_init(Instant::now);
+    let offset = TICK_OFFSET_MS.load(Ordering::Relaxed);
+    start
+        .elapsed()
+        .as_millis()
+        .saturating_add(offset as u128) as u64
 }

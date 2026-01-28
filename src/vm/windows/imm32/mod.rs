@@ -12,6 +12,7 @@ fn imm_states() -> &'static Mutex<HashMap<u32, u32>> {
 }
 
 fn imm_associate_context(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "ImmAssociateContext");
     let (hwnd, himc) = vm_args!(vm, stack_ptr; u32, u32);
     if hwnd == 0 {
         return 0;
@@ -38,6 +39,120 @@ pub fn register(vm: &mut Vm) {
         crate::vm::stdcall_args(2),
         imm_associate_context,
     );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "ImmGetContext",
+        crate::vm::stdcall_args(1),
+        imm_get_context,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "ImmReleaseContext",
+        crate::vm::stdcall_args(2),
+        imm_release_context,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "ImmGetCompositionStringW",
+        crate::vm::stdcall_args(4),
+        imm_get_composition_string_w,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "ImmGetDefaultIMEWnd",
+        crate::vm::stdcall_args(1),
+        imm_get_default_ime_wnd,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "ImmNotifyIME",
+        crate::vm::stdcall_args(3),
+        imm_notify_ime,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "ImmSetCandidateWindow",
+        crate::vm::stdcall_args(2),
+        imm_set_candidate_window,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "ImmSetCompositionFontW",
+        crate::vm::stdcall_args(2),
+        imm_set_composition_font_w,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "ImmSetCompositionWindow",
+        crate::vm::stdcall_args(2),
+        imm_set_composition_window,
+    );
+}
+
+fn imm_get_context(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "ImmGetContext");
+    let (hwnd,) = vm_args!(vm, stack_ptr; u32);
+    if hwnd == 0 {
+        return 0;
+    }
+    let mut states = imm_states().lock().expect("imm states");
+    if let Some(&himc) = states.get(&hwnd) {
+        return himc;
+    }
+    let himc = alloc_imm_handle();
+    states.insert(hwnd, himc);
+    himc
+}
+
+fn imm_release_context(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "ImmReleaseContext");
+    let (_hwnd, _himc) = vm_args!(vm, stack_ptr; u32, u32);
+    1
+}
+
+fn imm_get_composition_string_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "ImmGetCompositionStringW");
+    let (_himc, _index, _buffer_ptr, _buffer_len) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    0
+}
+
+fn imm_get_default_ime_wnd(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "ImmGetDefaultIMEWnd");
+    let (_hwnd,) = vm_args!(vm, stack_ptr; u32);
+    0
+}
+
+fn imm_notify_ime(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "ImmNotifyIME");
+    let (_himc, _action, _index, _value) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
+    1
+}
+
+fn imm_set_candidate_window(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "ImmSetCandidateWindow");
+    let (_himc, _cand_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    1
+}
+
+fn imm_set_composition_font_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "ImmSetCompositionFontW");
+    let (_himc, _logfont_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    1
+}
+
+fn imm_set_composition_window(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "ImmSetCompositionWindow");
+    let (_himc, _comp_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    1
+}
+
+fn alloc_imm_handle() -> u32 {
+    static NEXT: OnceLock<Mutex<u32>> = OnceLock::new();
+    let mut guard = NEXT.get_or_init(|| Mutex::new(0x6200_0000)).lock().expect("imm handle");
+    let handle = *guard;
+    *guard = guard.wrapping_add(1);
+    handle
 }
 
 #[cfg(test)]

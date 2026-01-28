@@ -23,7 +23,9 @@ use bstr::{
     sys_string_byte_len, sys_string_len,
 };
 use convert::{var_bstr_cat, var_ui4_from_str};
-use property::{ole_create_font_indirect, ole_create_property_frame};
+use property::{
+    ole_create_font_indirect, ole_create_property_frame, ole_create_property_frame_indirect,
+};
 use safearray::{
     safe_array_access_data, safe_array_create, safe_array_destroy, safe_array_unaccess_data,
 };
@@ -206,6 +208,7 @@ pub fn register(vm: &mut Vm) {
 
     // UI helpers (stub).
     vm.register_import_ordinal_stdcall(DLL_NAME, 417, 44, ole_create_property_frame);
+    vm.register_import_ordinal_stdcall(DLL_NAME, 418, 4, ole_create_property_frame_indirect);
     vm.register_import_ordinal_stdcall(DLL_NAME, 420, 12, ole_create_font_indirect);
 
     vm.register_import_stdcall(
@@ -213,6 +216,12 @@ pub fn register(vm: &mut Vm) {
         "OleCreatePropertyFrame",
         crate::vm::stdcall_args(11),
         ole_create_property_frame,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "OleCreatePropertyFrameIndirect",
+        crate::vm::stdcall_args(1),
+        ole_create_property_frame_indirect,
     );
     vm.register_import_stdcall(
         DLL_NAME,

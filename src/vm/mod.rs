@@ -16,4 +16,6 @@ pub use state::{HostCall, Vm};
 pub use types::{ComOutParam, ExecuteOptions, Value};
 
 pub(crate) use registers::*;
-pub(crate) use state::{FileHandle, Flags, HostFunction, OsState, PendingThread, Registers};
+pub(crate) use state::{
+    CallFrame, FileHandle, Flags, HostFunction, OsState, PendingThread, Registers,
+};

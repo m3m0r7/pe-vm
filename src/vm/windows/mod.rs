@@ -3,6 +3,7 @@
 #[macro_use]
 pub mod macros;
 pub mod advapi32;
+pub mod clr;
 pub mod com;
 pub mod comdlg32;
 pub mod core;
@@ -33,6 +34,8 @@ pub mod vcruntime;
 pub mod version;
 pub mod winhttp;
 pub mod wininet;
+pub mod winmm;
+pub mod winspool;
 pub mod ws2_32;
 pub mod wtsapi32;
 
@@ -48,6 +51,19 @@ pub fn check_stub(vm: &Vm, dll: &str, function: &str) {
     } else {
         panic!(
             "Not implemented: {dll}!{function}. \
+            Set bypass.not_implemented_module: true in settings to bypass."
+        );
+    }
+}
+
+/// Panic or log when a stub-only module is loaded.
+#[inline]
+pub fn check_stub_module(vm: &Vm, dll: &str) {
+    if vm.config().bypass_settings().not_implemented_module {
+        eprintln!("[pe_vm] stub module: {dll} (not implemented, bypassed)");
+    } else {
+        panic!(
+            "Not implemented module: {dll}. \
             Set bypass.not_implemented_module: true in settings to bypass."
         );
     }
@@ -104,6 +120,8 @@ pub fn register_default(vm: &mut Vm) {
     msvcr100::register(vm);
     msvcp120::register(vm);
     msvcr40d::register(vm);
+    vm.register_import_alias("msvcrt.dll", msvcr100::DLL_NAME);
+    vm.register_import_alias("msvcrt.dll", msvcr40d::DLL_NAME);
     mscoree::register(vm);
     ole::register(vm);
     ole32::register(vm);
@@ -115,9 +133,12 @@ pub fn register_default(vm: &mut Vm) {
     wtsapi32::register(vm);
     wininet::register(vm);
     winhttp::register(vm);
+    winmm::register(vm);
+    winspool::register(vm);
     psapi::register(vm);
     userenv::register(vm);
     stkit432::register(vm);
     mfc40d::register(vm);
     mfcn40d::register(vm);
+    vm.allow_registered_modules();
 }

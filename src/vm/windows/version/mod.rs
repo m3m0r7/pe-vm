@@ -2,11 +2,7 @@
 
 pub const DLL_NAME: &str = "VERSION.dll";
 
-use crate::vm::windows::check_stub;
 use crate::vm::Vm;
-
-define_stub_fn!(DLL_NAME, get_file_version_info_a, 0);
-define_stub_fn!(DLL_NAME, ver_query_value_a, 0);
 
 pub fn register(vm: &mut Vm) {
     vm.register_import_stdcall(
@@ -17,9 +13,21 @@ pub fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         DLL_NAME,
+        "GetFileVersionInfoSizeW",
+        crate::vm::stdcall_args(2),
+        get_file_version_info_size_w,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
         "GetFileVersionInfoA",
         crate::vm::stdcall_args(4),
         get_file_version_info_a,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "GetFileVersionInfoW",
+        crate::vm::stdcall_args(4),
+        get_file_version_info_w,
     );
     vm.register_import_stdcall(
         DLL_NAME,
@@ -27,14 +35,49 @@ pub fn register(vm: &mut Vm) {
         crate::vm::stdcall_args(4),
         ver_query_value_a,
     );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "VerQueryValueW",
+        crate::vm::stdcall_args(4),
+        ver_query_value_w,
+    );
 }
 
 fn get_file_version_info_size_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
-    check_stub(vm, DLL_NAME, "GetFileVersionInfoSizeA");
+    crate::vm::windows::check_stub(vm, DLL_NAME, "GetFileVersionInfoSizeA");
     let (_, handle_ptr) = vm_args!(vm, stack_ptr; u32, u32);
     if handle_ptr != 0 {
         let _ = vm.write_u32(handle_ptr, 0);
     }
+    0
+}
+
+fn get_file_version_info_size_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "GetFileVersionInfoSizeW");
+    let (_, handle_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    if handle_ptr != 0 {
+        let _ = vm.write_u32(handle_ptr, 0);
+    }
+    0
+}
+
+fn get_file_version_info_a(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "GetFileVersionInfoA");
+    0
+}
+
+fn get_file_version_info_w(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "GetFileVersionInfoW");
+    0
+}
+
+fn ver_query_value_a(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "VerQueryValueA");
+    0
+}
+
+fn ver_query_value_w(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "VerQueryValueW");
     0
 }
 

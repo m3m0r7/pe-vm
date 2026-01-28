@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::architecture::intel::x86::X86Executor;
@@ -7,6 +8,8 @@ use crate::pe::ResourceDirectory;
 use super::modules::module_filename;
 use crate::vm::state::FpuState;
 use crate::vm::*;
+
+static NEXT_PROCESS_ID: AtomicU32 = AtomicU32::new(1);
 
 impl Vm {
     pub fn new(config: VmConfig) -> Result<Self, VmError> {
@@ -28,7 +31,9 @@ impl Vm {
             regs: Registers::default(),
             xmm: [[0u8; 16]; 8],
             flags: Flags::default(),
+            host_skip_restore: false,
             stack_top: 0,
+            stack_bottom: 0,
             stack_depth: 0,
             heap_start: 0,
             heap_end: 0,
@@ -44,9 +49,16 @@ impl Vm {
             resource_sizes: HashMap::new(),
             dispatch_instance: None,
             last_com_out_params: Vec::new(),
-            last_error: 0,
+            last_error: HashMap::new(),
+            last_error_cache_tid: 0,
+            last_error_cache_value: 0,
+            errno_addr: 0,
+            doserrno_addr: 0,
             main_module: None,
             modules: Vec::new(),
+            virtual_modules: HashMap::new(),
+            virtual_module_allowlist: HashSet::new(),
+            virtual_next_handle: 0x9000_0000,
             registry_handles: HashMap::new(),
             registry_next_handle: 0x1000_0000,
             file_handles: HashMap::new(),
@@ -57,11 +69,24 @@ impl Vm {
             find_next_handle: 0x4000_0000,
             event_handles: HashMap::new(),
             event_next_handle: 0x5000_0000,
+            semaphore_handles: HashMap::new(),
+            semaphore_next_handle: 0x5100_0000,
+            user_timers: HashMap::new(),
+            user_timer_next_id: 1,
+            timer_queue_timers: HashMap::new(),
+            winmm_timers: HashMap::new(),
+            winmm_timer_next_id: 1,
             threadpool_timers: HashMap::new(),
             threadpool_waits: HashMap::new(),
             threadpool_next_handle: 0x8000_0000,
+            init_once: HashMap::new(),
             tls_values: HashMap::new(),
+            tls_templates: HashMap::new(),
             tls_next_index: 1,
+            tls_array_ptr: 0,
+            tls_array_len: 0,
+            process_id: alloc_process_id(),
+            thread_id: 1,
             unhandled_exception_filter: 0,
             message_box_mode,
             onexit_tables: BTreeMap::new(),
@@ -75,24 +100,38 @@ impl Vm {
             dynamic_import_next: 0x7000_0000,
             atl_string_mgr: None,
             pending_threads: Vec::new(),
+            runnable_threads: VecDeque::new(),
+            threads: HashMap::new(),
+            waiting_threads: HashSet::new(),
+            scheduler_active: false,
             next_thread_handle: 0x6000_0000,
             thread_messages: VecDeque::new(),
             stdout: Arc::new(Mutex::new(Vec::new())),
             executor: X86Executor::new(),
             fpu: FpuState::default(),
+            call_stack: Vec::new(),
             file_mappings: HashMap::new(),
             file_mapping_next_handle: 0x3000,
             mapped_views: HashMap::new(),
         };
+        vm.tls_values.insert(vm.thread_id, HashMap::new());
+        vm.set_last_error(0);
+        if !vm.config.env_ref().is_empty() {
+            vm.set_env(vm.config.env_ref().clone());
+        }
         // Register default Windows stubs up front for import resolution.
         if matches!(vm.config.os_value(), Os::Windows) {
             windows::register_default(&mut vm);
             let windows_dir = vm.default_windows_dir();
             let temp_dir = vm.default_temp_dir();
-            vm.set_env_entry("windir".to_string(), Some(windows_dir.clone()));
-            vm.set_env_entry("SystemRoot".to_string(), Some(windows_dir));
-            vm.set_env_entry("TEMP".to_string(), Some(temp_dir.clone()));
-            vm.set_env_entry("TMP".to_string(), Some(temp_dir));
+            set_env_default(&mut vm, "windir", windows_dir.clone());
+            set_env_default(&mut vm, "SystemRoot", windows_dir.clone());
+            set_env_default(&mut vm, "TEMP", temp_dir.clone());
+            set_env_default(&mut vm, "TMP", temp_dir);
+            merge_env_path(&mut vm, "Path", default_windows_path(&windows_dir));
+            set_env_default(&mut vm, "ComSpec", format!("{windows_dir}\\System32\\cmd.exe"));
+            set_env_default(&mut vm, "SystemDrive", "C:".to_string());
+            set_env_default(&mut vm, "USERPROFILE", "C:\\Users\\Default".to_string());
         }
         Ok(vm)
     }
@@ -163,4 +202,54 @@ impl Vm {
     pub(crate) fn dispatch_instance(&self) -> Option<u32> {
         self.dispatch_instance
     }
+}
+
+fn alloc_process_id() -> u32 {
+    loop {
+        let pid = NEXT_PROCESS_ID.fetch_add(1, Ordering::SeqCst);
+        if pid != 0 {
+            return pid;
+        }
+    }
+}
+
+fn set_env_default(vm: &mut Vm, key: &str, value: String) {
+    if vm.env_value(key).is_none() {
+        vm.set_env_entry(key.to_string(), Some(value));
+    }
+}
+
+fn merge_env_path(vm: &mut Vm, key: &str, default_value: String) {
+    let Some(existing) = vm.env_value(key).map(|value| value.to_string()) else {
+        vm.set_env_entry(key.to_string(), Some(default_value));
+        return;
+    };
+    let merged = merge_path_entries(&default_value, &existing);
+    vm.set_env_entry(key.to_string(), Some(merged));
+}
+
+fn merge_path_entries(default_value: &str, extra_value: &str) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut parts = Vec::new();
+    for entry in default_value.split(';').chain(extra_value.split(';')) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            parts.push(trimmed.to_string());
+        }
+    }
+    parts.join(";")
+}
+
+fn default_windows_path(windows_dir: &str) -> String {
+    let system32 = format!("{windows_dir}\\System32");
+    let mut parts = Vec::new();
+    parts.push(system32.clone());
+    parts.push(windows_dir.to_string());
+    parts.push(format!("{system32}\\Wbem"));
+    parts.push(format!("{system32}\\WindowsPowerShell\\v1.0\\"));
+    parts.join(";")
 }

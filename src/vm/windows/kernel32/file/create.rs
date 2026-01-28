@@ -63,6 +63,12 @@ pub(super) fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         "KERNEL32.dll",
+        "MoveFileW",
+        crate::vm::stdcall_args(2),
+        move_file_w,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
         "CreateHardLinkW",
         crate::vm::stdcall_args(3),
         create_hard_link_w,
@@ -72,6 +78,12 @@ pub(super) fn register(vm: &mut Vm) {
         "RemoveDirectoryW",
         crate::vm::stdcall_args(1),
         remove_directory_w,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
+        "RemoveDirectoryA",
+        crate::vm::stdcall_args(1),
+        remove_directory_a,
     );
     vm.register_import_stdcall(
         "KERNEL32.dll",
@@ -105,6 +117,16 @@ fn copy_file_w(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     let src = read_w_string(_vm, src_ptr);
     let dst = read_w_string(_vm, dst_ptr);
     copy_file_common(_vm, &src, &dst, fail_if_exists != 0)
+}
+
+fn move_file_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (src_ptr, dst_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    if src_ptr == 0 || dst_ptr == 0 {
+        return 0;
+    }
+    let src = read_w_string(vm, src_ptr);
+    let dst = read_w_string(vm, dst_ptr);
+    move_file_common(vm, &src, &dst)
 }
 
 fn create_directory_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -258,23 +280,7 @@ fn move_file_ex_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
     }
     let src = read_w_string(vm, src_ptr);
     let dst = read_w_string(vm, dst_ptr);
-    let host_src = vm.map_path(&src);
-    let host_dst = vm.map_path(&dst);
-    if let Some(parent) = std::path::Path::new(&host_dst).parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Some(data) = vm.virtual_files.remove(&host_src) {
-        vm.virtual_files.insert(host_dst.clone(), data);
-    }
-    if std::fs::rename(&host_src, &host_dst).is_ok() {
-        return 1;
-    }
-    if std::fs::copy(&host_src, &host_dst).is_ok() {
-        let _ = std::fs::remove_file(&host_src);
-        return 1;
-    }
-    vm.set_last_error(ERROR_FILE_NOT_FOUND);
-    0
+    move_file_common(vm, &src, &dst)
 }
 
 fn create_hard_link_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -293,6 +299,10 @@ fn create_hard_link_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
 }
 
 fn remove_directory_w(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    1
+}
+
+fn remove_directory_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     1
 }
 
@@ -335,4 +345,27 @@ fn copy_file_common(vm: &mut Vm, src: &str, dst: &str, fail_if_exists: bool) -> 
             0
         }
     }
+}
+
+fn move_file_common(vm: &mut Vm, src: &str, dst: &str) -> u32 {
+    if src.trim().is_empty() || dst.trim().is_empty() {
+        return 0;
+    }
+    let host_src = vm.map_path(src);
+    let host_dst = vm.map_path(dst);
+    if let Some(parent) = std::path::Path::new(&host_dst).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Some(data) = vm.virtual_files.remove(&host_src) {
+        vm.virtual_files.insert(host_dst.clone(), data);
+    }
+    if std::fs::rename(&host_src, &host_dst).is_ok() {
+        return 1;
+    }
+    if std::fs::copy(&host_src, &host_dst).is_ok() {
+        let _ = std::fs::remove_file(&host_src);
+        return 1;
+    }
+    vm.set_last_error(ERROR_FILE_NOT_FOUND);
+    0
 }

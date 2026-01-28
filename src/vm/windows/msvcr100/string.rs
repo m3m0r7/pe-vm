@@ -139,8 +139,25 @@ fn strlen_bytes(vm: &Vm, ptr: u32) -> usize {
     len
 }
 
+fn trace_cmp(vm: &Vm, left: u32, right: u32, name: &str) {
+    if std::env::var("PE_VM_TRACE_CMP").is_ok() {
+        let left_bytes = read_c_string_bytes(vm, left, 128);
+        let right_bytes = read_c_string_bytes(vm, right, 128);
+        let left_text = String::from_utf8_lossy(&left_bytes);
+        let right_text = String::from_utf8_lossy(&right_bytes);
+        if left_text.starts_with('-')
+            || right_text.starts_with('-')
+            || left_text.contains("version")
+            || right_text.contains("version")
+        {
+            eprintln!("[pe_vm] {name} left={left_text:?} right={right_text:?}");
+        }
+    }
+}
+
 fn strcmp_impl(vm: &mut Vm, sp: u32) -> u32 {
     let (left, right) = vm_args!(vm, sp; u32, u32);
+    trace_cmp(vm, left, right, "strcmp");
     let mut idx = 0u32;
     loop {
         let a = vm.read_u8(left.wrapping_add(idx)).unwrap_or(0);
@@ -154,6 +171,7 @@ fn strcmp_impl(vm: &mut Vm, sp: u32) -> u32 {
 
 fn strncmp_impl(vm: &mut Vm, sp: u32) -> u32 {
     let (left, right, count) = vm_args!(vm, sp; u32, u32, u32);
+    trace_cmp(vm, left, right, "strncmp");
     let mut idx = 0u32;
     while idx < count {
         let a = vm.read_u8(left.wrapping_add(idx)).unwrap_or(0);
@@ -168,6 +186,7 @@ fn strncmp_impl(vm: &mut Vm, sp: u32) -> u32 {
 
 fn stricmp_impl(vm: &mut Vm, sp: u32) -> u32 {
     let (left, right) = vm_args!(vm, sp; u32, u32);
+    trace_cmp(vm, left, right, "stricmp");
     let mut idx = 0u32;
     loop {
         let a = vm
@@ -187,6 +206,7 @@ fn stricmp_impl(vm: &mut Vm, sp: u32) -> u32 {
 
 fn strnicmp_impl(vm: &mut Vm, sp: u32) -> u32 {
     let (left, right, count) = vm_args!(vm, sp; u32, u32, u32);
+    trace_cmp(vm, left, right, "strnicmp");
     let mut idx = 0u32;
     while idx < count {
         let a = vm
@@ -1046,10 +1066,13 @@ fn memcpy_impl(vm: &mut Vm, sp: u32) -> u32 {
         return dest;
     }
     let trace_mem = std::env::var("PE_VM_TRACE_MEM").is_ok();
-    let mut buf = Vec::with_capacity(count);
-    for i in 0..count {
-        buf.push(vm.read_u8(src.wrapping_add(i as u32)).unwrap_or(0));
-    }
+    let buf = read_bytes_fast(vm, src, count).unwrap_or_else(|| {
+        let mut buf = Vec::with_capacity(count);
+        for i in 0..count {
+            buf.push(vm.read_u8(src.wrapping_add(i as u32)).unwrap_or(0));
+        }
+        buf
+    });
     if trace_mem {
         let preview = buf
             .iter()
@@ -1073,10 +1096,13 @@ fn memcpy_s_impl(vm: &mut Vm, sp: u32) -> u32 {
     }
     let to_copy = count.min(dest_size);
     let trace_mem = std::env::var("PE_VM_TRACE_MEM").is_ok();
-    let mut buf = Vec::with_capacity(to_copy);
-    for i in 0..to_copy {
-        buf.push(vm.read_u8(src.wrapping_add(i as u32)).unwrap_or(0));
-    }
+    let buf = read_bytes_fast(vm, src, to_copy).unwrap_or_else(|| {
+        let mut buf = Vec::with_capacity(to_copy);
+        for i in 0..to_copy {
+            buf.push(vm.read_u8(src.wrapping_add(i as u32)).unwrap_or(0));
+        }
+        buf
+    });
     if trace_mem {
         let preview = buf
             .iter()
@@ -1099,10 +1125,13 @@ fn memmove_impl(vm: &mut Vm, sp: u32) -> u32 {
     }
     let trace_mem = std::env::var("PE_VM_TRACE_MEM").is_ok();
     // Use a temporary buffer to handle overlap correctly.
-    let mut buf = Vec::with_capacity(count);
-    for i in 0..count {
-        buf.push(vm.read_u8(src.wrapping_add(i as u32)).unwrap_or(0));
-    }
+    let buf = read_bytes_fast(vm, src, count).unwrap_or_else(|| {
+        let mut buf = Vec::with_capacity(count);
+        for i in 0..count {
+            buf.push(vm.read_u8(src.wrapping_add(i as u32)).unwrap_or(0));
+        }
+        buf
+    });
     if trace_mem {
         let preview = buf
             .iter()
@@ -1126,10 +1155,13 @@ fn memmove_s_impl(vm: &mut Vm, sp: u32) -> u32 {
     }
     let to_copy = count.min(dest_size);
     let trace_mem = std::env::var("PE_VM_TRACE_MEM").is_ok();
-    let mut buf = Vec::with_capacity(to_copy);
-    for i in 0..to_copy {
-        buf.push(vm.read_u8(src.wrapping_add(i as u32)).unwrap_or(0));
-    }
+    let buf = read_bytes_fast(vm, src, to_copy).unwrap_or_else(|| {
+        let mut buf = Vec::with_capacity(to_copy);
+        for i in 0..to_copy {
+            buf.push(vm.read_u8(src.wrapping_add(i as u32)).unwrap_or(0));
+        }
+        buf
+    });
     if trace_mem {
         let preview = buf
             .iter()
@@ -1151,11 +1183,10 @@ fn memset_impl(vm: &mut Vm, sp: u32) -> u32 {
         return dest;
     }
     let byte = (value & 0xFF) as u8;
-    let buf = vec![byte; count];
     if std::env::var("PE_VM_TRACE_MEM").is_ok() {
         eprintln!("[pe_vm] memset dest=0x{dest:08X} value=0x{byte:02X} count={count}");
     }
-    let _ = vm.write_bytes(dest, &buf);
+    let _ = vm.memset(dest, byte, count);
     dest
 }
 
@@ -1186,6 +1217,21 @@ fn memchr_impl(vm: &mut Vm, sp: u32) -> u32 {
         }
     }
     0
+}
+
+fn read_bytes_fast(vm: &Vm, addr: u32, len: usize) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    if addr < vm.base {
+        return None;
+    }
+    let offset = addr.wrapping_sub(vm.base) as usize;
+    let end = offset.checked_add(len)?;
+    if end > vm.memory.len() {
+        return None;
+    }
+    Some(vm.memory[offset..end].to_vec())
 }
 
 fn memccpy_impl(vm: &mut Vm, sp: u32) -> u32 {

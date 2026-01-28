@@ -37,6 +37,12 @@ pub fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         DLL_NAME,
+        "AllocConsole",
+        crate::vm::stdcall_args(0),
+        alloc_console,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
         "GetStdHandle",
         crate::vm::stdcall_args(1),
         get_std_handle,
@@ -46,6 +52,12 @@ pub fn register(vm: &mut Vm) {
         "SetStdHandle",
         crate::vm::stdcall_args(2),
         set_std_handle,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "ReadConsoleA",
+        crate::vm::stdcall_args(5),
+        read_console_a,
     );
     vm.register_import_stdcall(
         DLL_NAME,
@@ -84,6 +96,12 @@ pub fn register(vm: &mut Vm) {
         set_console_ctrl_handler,
     );
     vm.register_import_stdcall(DLL_NAME, "ReadFile", crate::vm::stdcall_args(5), read_file);
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "WriteConsoleA",
+        crate::vm::stdcall_args(5),
+        write_console_a,
+    );
     vm.register_import_stdcall(
         DLL_NAME,
         "WriteConsoleW",
@@ -139,6 +157,18 @@ fn set_std_handle(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     1
 }
 
+fn alloc_console(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    1
+}
+
+fn read_console_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_, _, _, chars_read, _) = vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    if chars_read != 0 {
+        let _ = vm.write_u32(chars_read, 0);
+    }
+    1
+}
+
 fn read_console_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (_, _, _, chars_read, _) = vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
     if chars_read != 0 {
@@ -184,7 +214,8 @@ fn set_console_ctrl_handler(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
 }
 
 fn read_file(vm: &mut Vm, stack_ptr: u32) -> u32 {
-    let (handle, buffer, count, bytes_read, _) = vm_args!(vm, stack_ptr; u32, u32, usize, u32, u32);
+    let (handle, buffer, count, bytes_read, overlapped) =
+        vm_args!(vm, stack_ptr; u32, u32, usize, u32, u32);
     let mut status = 0;
     match handle {
         STD_INPUT_HANDLE => {
@@ -200,12 +231,38 @@ fn read_file(vm: &mut Vm, stack_ptr: u32) -> u32 {
             }
         }
         _ => {
-            if let Some(bytes) = vm.file_read(handle, count) {
+            let bytes = if overlapped != 0 {
+                let offset_low = vm.read_u32(overlapped.wrapping_add(8)).unwrap_or(0);
+                let offset_high = vm.read_u32(overlapped.wrapping_add(12)).unwrap_or(0);
+                let offset = ((offset_high as u64) << 32) | (offset_low as u64);
+                let saved = vm.file_handles.get(&handle).map(|file| file.cursor);
+                if !(offset_low == 0xFFFF_FFFF && offset_high == 0xFFFF_FFFF) {
+                    let _ = vm.file_seek(handle, offset as i64, 0);
+                }
+                let bytes = vm.file_read(handle, count);
+                if let Some(saved) = saved {
+                    if let Some(file) = vm.file_handles.get_mut(&handle) {
+                        file.cursor = saved;
+                    }
+                }
+                bytes
+            } else {
+                vm.file_read(handle, count)
+            };
+            if let Some(bytes) = bytes {
                 if buffer != 0 {
                     let _ = vm.write_bytes(buffer, &bytes);
                 }
                 if bytes_read != 0 {
                     let _ = vm.write_u32(bytes_read, bytes.len() as u32);
+                }
+                if overlapped != 0 {
+                    let _ = vm.write_u32(overlapped, 0);
+                    let _ = vm.write_u32(overlapped.wrapping_add(4), bytes.len() as u32);
+                    let event = vm.read_u32(overlapped.wrapping_add(16)).unwrap_or(0);
+                    if let Some(event) = vm.event_handles.get_mut(&event) {
+                        event.signaled = true;
+                    }
                 }
                 status = 1;
             } else {
@@ -232,11 +289,28 @@ fn read_file(vm: &mut Vm, stack_ptr: u32) -> u32 {
             .ok()
             .map(|addr| format!(" ret=0x{addr:08X}"))
             .unwrap_or_default();
+        let ov = if overlapped != 0 {
+            format!(" ov=0x{overlapped:08X}")
+        } else {
+            String::new()
+        };
         eprintln!(
-            "[pe_vm] ReadFile: handle=0x{handle:08X} buffer=0x{buffer:08X} count={count} status={status} bytes={logged} path={path}{ret}"
+            "[pe_vm] ReadFile: handle=0x{handle:08X} buffer=0x{buffer:08X} count={count} status={status} bytes={logged} path={path}{ret}{ov}"
         );
     }
     status
+}
+
+fn write_console_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_, buffer, count, written, _) = vm_args!(vm, stack_ptr; u32, u32, usize, u32, u32);
+    if buffer != 0 && count > 0 {
+        let bytes = read_bytes(vm, buffer, count);
+        vm.write_stdout(&String::from_utf8_lossy(&bytes));
+        if written != 0 {
+            let _ = vm.write_u32(written, count as u32);
+        }
+    }
+    1
 }
 
 fn write_console_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -252,7 +326,8 @@ fn write_console_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
 }
 
 fn write_file(vm: &mut Vm, stack_ptr: u32) -> u32 {
-    let (handle, buffer, count, written, _) = vm_args!(vm, stack_ptr; u32, u32, usize, u32, u32);
+    let (handle, buffer, count, written, overlapped) =
+        vm_args!(vm, stack_ptr; u32, u32, usize, u32, u32);
     if buffer == 0 || count == 0 {
         if written != 0 {
             let _ = vm.write_u32(written, 0);
@@ -275,21 +350,49 @@ fn write_file(vm: &mut Vm, stack_ptr: u32) -> u32 {
             }
             0
         }
-        _ => match vm.file_write(handle, &bytes) {
-            Some(wrote) => {
-                if written != 0 {
-                    let _ = vm.write_u32(written, wrote as u32);
+        _ => {
+            let write_result = if overlapped != 0 {
+                let offset_low = vm.read_u32(overlapped.wrapping_add(8)).unwrap_or(0);
+                let offset_high = vm.read_u32(overlapped.wrapping_add(12)).unwrap_or(0);
+                let offset = ((offset_high as u64) << 32) | (offset_low as u64);
+                let saved = vm.file_handles.get(&handle).map(|file| file.cursor);
+                if !(offset_low == 0xFFFF_FFFF && offset_high == 0xFFFF_FFFF) {
+                    let _ = vm.file_seek(handle, offset as i64, 0);
                 }
-                1
-            }
-            None => {
-                vm.set_last_error(ERROR_INVALID_HANDLE);
-                if written != 0 {
-                    let _ = vm.write_u32(written, 0);
+                let result = vm.file_write(handle, &bytes);
+                if let Some(saved) = saved {
+                    if let Some(file) = vm.file_handles.get_mut(&handle) {
+                        file.cursor = saved;
+                    }
                 }
-                0
+                result
+            } else {
+                vm.file_write(handle, &bytes)
+            };
+            match write_result {
+                Some(wrote) => {
+                    if written != 0 {
+                        let _ = vm.write_u32(written, wrote as u32);
+                    }
+                    if overlapped != 0 {
+                        let _ = vm.write_u32(overlapped, 0);
+                        let _ = vm.write_u32(overlapped.wrapping_add(4), wrote as u32);
+                        let event = vm.read_u32(overlapped.wrapping_add(16)).unwrap_or(0);
+                        if let Some(event) = vm.event_handles.get_mut(&event) {
+                            event.signaled = true;
+                        }
+                    }
+                    1
+                }
+                None => {
+                    vm.set_last_error(ERROR_INVALID_HANDLE);
+                    if written != 0 {
+                        let _ = vm.write_u32(written, 0);
+                    }
+                    0
+                }
             }
-        },
+        }
     };
     if std::env::var("PE_VM_TRACE").is_ok() {
         let logged = if written != 0 {
@@ -297,8 +400,13 @@ fn write_file(vm: &mut Vm, stack_ptr: u32) -> u32 {
         } else {
             0
         };
+        let ov = if overlapped != 0 {
+            format!(" ov=0x{overlapped:08X}")
+        } else {
+            String::new()
+        };
         eprintln!(
-            "[pe_vm] WriteFile: handle=0x{handle:08X} buffer=0x{buffer:08X} count={count} status={status} bytes={logged}"
+            "[pe_vm] WriteFile: handle=0x{handle:08X} buffer=0x{buffer:08X} count={count} status={status} bytes={logged}{ov}"
         );
     }
     status

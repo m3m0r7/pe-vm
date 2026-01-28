@@ -18,11 +18,17 @@
 #  execution_limit: 1000000
 #  # Heap size in bytes for the guest process. Default: 0x800000 (8MB).
 #  heap_size: 8388608
+#  # Environment variables for the guest process.
+#  env:
+#    # PATH for resolving external tools (guest path semantics).
+#    PATH: "C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\Wbem;C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\"
 #  # Guest-to-host path mappings used for file resolution.
 #  paths:
 #    # "Guest path": "Host path" (use escaped backslashes for Windows paths).
 #    "C:\\path\\to\\guest_dir": "/path/to/host_dir"
 #    "C:\\path\\to\\another_dir": "/path/to/another_host_dir"
+#    # Bind tool bin directories so Process.Start can resolve them.
+#    "C:\\Tools\\bin": "/path/to/tools/bin"
 
 #pe:
 #  # Additional path mappings merged into Pe::default_path_mapping.

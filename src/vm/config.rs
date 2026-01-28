@@ -30,6 +30,7 @@ pub struct VmConfig {
     architecture: Architecture,
     properties: Option<windows::registry::Registry>,
     paths: PathMapping,
+    env: BTreeMap<String, String>,
     font_path: Option<String>,
     execution_limit: u64,
     heap_size: usize,
@@ -45,6 +46,7 @@ impl VmConfig {
             architecture: Architecture::X86,
             properties: None,
             paths: PathMapping::new(),
+            env: BTreeMap::new(),
             font_path: None,
             execution_limit: 1_000_000,
             heap_size: 0x800000,
@@ -106,6 +108,16 @@ impl VmConfig {
 
     pub(crate) fn paths_mut(&mut self) -> &mut PathMapping {
         &mut self.paths
+    }
+
+    pub fn env(self, env: BTreeMap<String, String>) -> Self {
+        let mut config = self;
+        config.env = env;
+        config
+    }
+
+    pub(crate) fn env_ref(&self) -> &BTreeMap<String, String> {
+        &self.env
     }
 
     pub fn font_path(self, path: impl Into<String>) -> Self {

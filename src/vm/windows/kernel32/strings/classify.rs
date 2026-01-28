@@ -30,6 +30,12 @@ pub(super) fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         "KERNEL32.dll",
+        "CompareStringA",
+        crate::vm::stdcall_args(6),
+        compare_string_a,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
         "CompareStringW",
         crate::vm::stdcall_args(6),
         compare_string_w,
@@ -51,6 +57,12 @@ pub(super) fn register(vm: &mut Vm) {
         "IsDBCSLeadByte",
         crate::vm::stdcall_args(1),
         is_dbcs_lead_byte,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
+        "IsDBCSLeadByteEx",
+        crate::vm::stdcall_args(2),
+        is_dbcs_lead_byte_ex,
     );
     vm.register_import_stdcall(
         "KERNEL32.dll",
@@ -109,6 +121,25 @@ fn compare_string_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
     }
 }
 
+fn compare_string_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_locale, flags, left_ptr, left_len, right_ptr, right_len) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, i32, u32, i32);
+    if left_ptr == 0 || right_ptr == 0 {
+        return 0;
+    }
+    let mut left = String::from_utf8_lossy(&read_bytes(vm, left_ptr, left_len)).to_string();
+    let mut right = String::from_utf8_lossy(&read_bytes(vm, right_ptr, right_len)).to_string();
+    if flags & 0x0000_0001 != 0 {
+        left = left.to_ascii_lowercase();
+        right = right.to_ascii_lowercase();
+    }
+    match left.cmp(&right) {
+        std::cmp::Ordering::Less => 1,
+        std::cmp::Ordering::Equal => 2,
+        std::cmp::Ordering::Greater => 3,
+    }
+}
+
 fn lc_map_string_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (_locale, flags, src_ptr, src_len, dst_ptr, dst_len) =
         vm_args!(vm, stack_ptr; u32, u32, u32, i32, u32, usize);
@@ -160,7 +191,17 @@ fn lc_map_string_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
 }
 
 fn is_dbcs_lead_byte(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    0
+    let (byte,) = vm_args!(_vm, _stack_ptr; u32);
+    is_shift_jis_lead(byte as u8) as u32
+}
+
+fn is_dbcs_lead_byte_ex(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (code_page, byte) = vm_args!(_vm, _stack_ptr; u32, u32);
+    if code_page == 932 {
+        is_shift_jis_lead(byte as u8) as u32
+    } else {
+        0
+    }
 }
 
 fn ctype1_from_u16(unit: u16) -> u16 {
@@ -190,6 +231,10 @@ fn ctype1_from_u16(unit: u16) -> u16 {
         flags |= C1_CNTRL;
     }
     flags
+}
+
+fn is_shift_jis_lead(byte: u8) -> bool {
+    (0x81..=0x9F).contains(&byte) || (0xE0..=0xFC).contains(&byte)
 }
 
 fn ctype1_from_u8(byte: u8) -> u16 {

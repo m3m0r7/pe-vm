@@ -26,6 +26,16 @@ pub(crate) fn update_flags_logic16(vm: &mut Vm, result: u16) {
     vm.set_flags(zf, sf, false, false, pf);
 }
 
+pub(crate) fn update_flags_add16(vm: &mut Vm, a: u16, b: u16, result: u16) {
+    let sign = 0x8000;
+    let zf = result == 0;
+    let sf = (result & sign) != 0;
+    let of = ((a ^ result) & (b ^ result) & sign) != 0;
+    let cf = (a as u32 + b as u32) > 0xFFFF;
+    let pf = parity_even(result as u8);
+    vm.set_flags(zf, sf, of, cf, pf);
+}
+
 pub(crate) fn update_flags_add32(vm: &mut Vm, a: u32, b: u32, result: u32) {
     let sign = 0x8000_0000;
     let zf = result == 0;
@@ -58,6 +68,15 @@ pub(crate) fn update_flags_sub32(vm: &mut Vm, a: u32, b: u32, result: u32) {
 
 pub(crate) fn update_flags_sub32_with_cf(vm: &mut Vm, a: u32, b: u32, result: u32, cf: bool) {
     let sign = 0x8000_0000;
+    let zf = result == 0;
+    let sf = (result & sign) != 0;
+    let of = ((a ^ b) & (a ^ result) & sign) != 0;
+    let pf = parity_even(result as u8);
+    vm.set_flags(zf, sf, of, cf, pf);
+}
+
+pub(crate) fn update_flags_sub16_with_cf(vm: &mut Vm, a: u16, b: u16, result: u16, cf: bool) {
+    let sign = 0x8000;
     let zf = result == 0;
     let sf = (result & sign) != 0;
     let of = ((a ^ b) & (a ^ result) & sign) != 0;

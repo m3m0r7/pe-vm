@@ -947,6 +947,22 @@ fn dialog_box_indirect_param_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     result as u32
 }
 
+fn dialog_box_indirect_param_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    dialog_box_indirect_param_a(vm, stack_ptr)
+}
+
+fn dialog_box_param_w(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0
+}
+
+fn create_dialog_param_w(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0
+}
+
+fn create_dialog_indirect_param_w(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0
+}
+
 /// MapWindowPoints - Maps a set of points from one window's coordinate space to another
 /// Parameters:
 ///   - hWndFrom: Handle to source window
@@ -1002,6 +1018,30 @@ pub(super) fn register(vm: &mut Vm) {
         "DialogBoxIndirectParamA",
         crate::vm::stdcall_args(5),
         dialog_box_indirect_param_a,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "DialogBoxIndirectParamW",
+        crate::vm::stdcall_args(5),
+        dialog_box_indirect_param_w,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "DialogBoxParamW",
+        crate::vm::stdcall_args(5),
+        dialog_box_param_w,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "CreateDialogParamW",
+        crate::vm::stdcall_args(5),
+        create_dialog_param_w,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "CreateDialogIndirectParamW",
+        crate::vm::stdcall_args(5),
+        create_dialog_indirect_param_w,
     );
     vm.register_import_stdcall(
         DLL_NAME,

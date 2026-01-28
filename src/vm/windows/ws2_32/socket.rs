@@ -1,5 +1,7 @@
 //! Socket-related Winsock stubs.
 
+use crate::vm::state::ThreadMessage;
+use crate::vm::windows::user32::window_thread_for_hwnd;
 use crate::vm::Vm;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{
@@ -9,11 +11,12 @@ use std::time::Duration;
 
 use super::constants::{
     AF_INET, FD_ACCEPT, FD_CLOSE, FD_CONNECT, FD_READ, FD_WRITE, INVALID_SOCKET, SOCKET_ERROR,
-    SOCK_DGRAM, SOCK_STREAM, WSADATA_SIZE, WSADATA_VERSION, WSAEINVAL, WSAENOTSOCK, WSAEWOULDBLOCK,
+    SOCK_DGRAM, SOCK_STREAM, WSADATA_SIZE, WSADATA_VERSION, WSAEINVAL, WSAENOTSOCK,
+    WSAEWOULDBLOCK, _FD_OOB,
 };
 use super::store::{
-    alloc_socket, close_socket, push_socket_events, register_socket, set_last_error, socket_state,
-    with_socket_mut, SocketState,
+    alloc_socket, close_socket, push_socket_events, register_socket, set_last_error,
+    socket_async_info, socket_state, with_socket_mut, SocketState,
 };
 use super::trace::{log_connect, log_send, trace_net};
 use super::util::{parse_ipv4, read_fd_count, read_sockaddr_in, write_sockaddr_in};
@@ -74,16 +77,48 @@ pub(super) fn bind(vm: &mut Vm, stack_ptr: u32) -> u32 {
     }
 }
 
-fn signal_socket_event(vm: &mut Vm, handle: u32, events: u32) {
-    let Some(event_handle) = push_socket_events(handle, events) else {
+fn post_socket_async_message(vm: &mut Vm, hwnd: u32, msg: u32, socket: u32, event: u32) {
+    if hwnd == 0 || msg == 0 {
         return;
-    };
-    if let Some(event) = vm.event_handles.get_mut(&event_handle) {
-        event.signaled = true;
     }
-    trace_net(&format!(
-        "WSA signal event socket=0x{handle:08X} event=0x{event_handle:08X} mask=0x{events:08X}"
-    ));
+    let thread_id = window_thread_for_hwnd(hwnd).unwrap_or_else(|| vm.thread_id());
+    let lparam = event & 0xFFFF;
+    let time = crate::vm::windows::kernel32::tick_count_millis() as u32;
+    vm.queue_thread_message(ThreadMessage {
+        thread_id,
+        hwnd,
+        msg,
+        wparam: socket,
+        lparam,
+        time,
+        pt_x: 0,
+        pt_y: 0,
+    });
+}
+
+fn signal_socket_event(vm: &mut Vm, handle: u32, events: u32) {
+    if let Some(event_handle) = push_socket_events(handle, events) {
+        if let Some(event) = vm.event_handles.get_mut(&event_handle) {
+            event.signaled = true;
+        }
+        trace_net(&format!(
+            "WSA signal event socket=0x{handle:08X} event=0x{event_handle:08X} mask=0x{events:08X}"
+        ));
+    }
+    if let Some((hwnd, msg, mask)) = socket_async_info(handle) {
+        let matched = events & mask;
+        if matched != 0 {
+            const EVENT_BITS: [u32; 6] = [FD_READ, FD_WRITE, _FD_OOB, FD_ACCEPT, FD_CONNECT, FD_CLOSE];
+            for bit in EVENT_BITS {
+                if matched & bit != 0 {
+                    post_socket_async_message(vm, hwnd, msg, handle, bit);
+                }
+            }
+            trace_net(&format!(
+                "WSA async message socket=0x{handle:08X} hwnd=0x{hwnd:08X} msg=0x{msg:04X} mask=0x{matched:08X}"
+            ));
+        }
+    }
 }
 
 pub(super) fn closesocket(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -206,6 +241,14 @@ pub(super) fn htons(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let swapped = (value as u16).to_be();
     trace_net(&format!("WSA htons value=0x{value:08X} -> 0x{swapped:04X}"));
     swapped as u32
+}
+
+pub(super) fn ntohl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    htonl(vm, stack_ptr)
+}
+
+pub(super) fn ntohs(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    htons(vm, stack_ptr)
 }
 
 pub(super) fn inet_addr(vm: &mut Vm, stack_ptr: u32) -> u32 {

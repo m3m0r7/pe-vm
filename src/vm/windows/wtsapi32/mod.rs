@@ -13,6 +13,7 @@ const DUMMY_WTS_SERVER_HANDLE: u32 = 0x10001;
 ///     Returns: Server handle on success, NULL (0) on failure
 ///     For local server (NULL name), returns a valid dummy handle.
 fn wts_open_server_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "WTSOpenServerA");
     let (server_name_ptr,) = vm_args!(vm, stack_ptr; u32);
 
     if std::env::var("PE_VM_TRACE").is_ok() {
@@ -29,6 +30,7 @@ fn wts_open_server_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
 ///   - hServer: Handle to the server
 ///     Returns: void (we return 1 to indicate success, though Windows returns void)
 fn wts_close_server(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "WTSCloseServer");
     let (h_server,) = vm_args!(vm, stack_ptr; u32);
 
     if std::env::var("PE_VM_TRACE").is_ok() {
@@ -44,6 +46,7 @@ fn wts_close_server(vm: &mut Vm, stack_ptr: u32) -> u32 {
 ///   - pMemory: Pointer to the memory to free
 ///     Returns: void (we return 0)
 fn wts_free_memory(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "WTSFreeMemory");
     let (p_memory,) = vm_args!(vm, stack_ptr; u32);
 
     if std::env::var("PE_VM_TRACE").is_ok() {
@@ -102,6 +105,7 @@ const WTS_SESSION_INFO_SIZE: usize = 12;
 ///   - pCount: Receives number of WTS_SESSION_INFO structures returned
 ///     Returns: TRUE on success, FALSE on failure
 fn wts_enumerate_sessions_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "WTSEnumerateSessionsA");
     let (h_server, reserved, version, sessions_ptr, count_ptr) =
         vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
     let _ = (reserved, version); // Mark as intentionally unused

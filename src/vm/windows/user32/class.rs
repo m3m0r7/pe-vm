@@ -62,6 +62,12 @@ pub fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         DLL_NAME,
+        "GetClassInfoW",
+        crate::vm::stdcall_args(3),
+        get_class_info_w,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
         "RegisterClassA",
         crate::vm::stdcall_args(1),
         register_class_a,
@@ -84,6 +90,10 @@ pub fn register(vm: &mut Vm) {
         crate::vm::stdcall_args(1),
         register_class_ex_w,
     );
+}
+
+fn get_class_info_w(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0
 }
 
 fn resolve_class(vm: &Vm, class_ptr: u32, wide: bool) -> Option<WindowClass> {
@@ -126,6 +136,12 @@ fn register_class_internal(
     };
     if name.is_empty() {
         return 0;
+    }
+    if std::env::var("PE_VM_TRACE_MSG").is_ok() {
+        eprintln!(
+            "[pe_vm] RegisterClass{} name={name:?} wndproc=0x{wnd_proc:08X}",
+            if wide { "W" } else { "A" }
+        );
     }
     let mut registry = class_registry().lock().expect("class registry");
     if let Some(existing) = registry.by_name.get(&name) {

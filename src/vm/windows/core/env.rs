@@ -12,6 +12,11 @@ impl Vm {
         if let Ok(mut buffer) = self.stdout.lock() {
             buffer.extend_from_slice(text.as_bytes());
         }
+        if std::env::var("PE_VM_STDOUT_ECHO").is_ok() {
+            use std::io::Write;
+            let _ = std::io::stdout().write_all(text.as_bytes());
+            let _ = std::io::stdout().flush();
+        }
     }
 
     pub fn set_env(&mut self, env: BTreeMap<String, String>) {
@@ -32,6 +37,10 @@ impl Vm {
             }
         }
         None
+    }
+
+    pub(crate) fn env_map(&self) -> &BTreeMap<String, String> {
+        &self.env
     }
 
     pub fn set_env_entry(&mut self, key: String, value: Option<String>) {

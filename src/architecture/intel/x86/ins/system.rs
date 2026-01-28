@@ -1,6 +1,6 @@
 //! x86 system instruction handlers.
 
-use crate::vm::{Vm, VmError, REG_AL, REG_EAX, REG_EBX, REG_ECX, REG_EDX};
+use crate::vm::{Vm, VmError, REG_AH, REG_AL, REG_EAX, REG_EBX, REG_ECX, REG_EDX};
 
 use super::core::{decode_modrm, Prefixes};
 
@@ -74,15 +74,83 @@ pub(crate) fn std(vm: &mut Vm, cursor: u32, _prefixes: Prefixes) -> Result<(), V
     Ok(())
 }
 
-pub(crate) fn cdq(vm: &mut Vm, cursor: u32, _prefixes: Prefixes) -> Result<(), VmError> {
-    let eax = vm.reg32(REG_EAX) as i32;
-    let edx = if eax < 0 { 0xFFFF_FFFF } else { 0 };
-    vm.set_reg32(REG_EDX, edx);
+pub(crate) fn cwde(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), VmError> {
+    if prefixes.operand_size_16 {
+        let al = vm.reg8(REG_AL) as i8 as i16 as u16;
+        vm.set_reg16(REG_EAX, al);
+    } else {
+        let ax = vm.reg16(REG_EAX) as i16 as i32 as u32;
+        vm.set_reg32(REG_EAX, ax);
+    }
+    vm.set_eip(cursor + 1);
+    Ok(())
+}
+
+pub(crate) fn cdq(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), VmError> {
+    if prefixes.operand_size_16 {
+        let ax = vm.reg16(REG_EAX) as i16;
+        let dx = if ax < 0 { 0xFFFF } else { 0 };
+        vm.set_reg16(REG_EDX, dx);
+    } else {
+        let eax = vm.reg32(REG_EAX) as i32;
+        let edx = if eax < 0 { 0xFFFF_FFFF } else { 0 };
+        vm.set_reg32(REG_EDX, edx);
+    }
+    vm.set_eip(cursor + 1);
+    Ok(())
+}
+
+pub(crate) fn clc(vm: &mut Vm, cursor: u32, _prefixes: Prefixes) -> Result<(), VmError> {
+    vm.set_flags(vm.zf(), vm.sf(), vm.of(), false, vm.pf());
+    vm.set_eip(cursor + 1);
+    Ok(())
+}
+
+pub(crate) fn stc(vm: &mut Vm, cursor: u32, _prefixes: Prefixes) -> Result<(), VmError> {
+    vm.set_flags(vm.zf(), vm.sf(), vm.of(), true, vm.pf());
+    vm.set_eip(cursor + 1);
+    Ok(())
+}
+
+pub(crate) fn cmc(vm: &mut Vm, cursor: u32, _prefixes: Prefixes) -> Result<(), VmError> {
+    let cf = !vm.cf();
+    vm.set_flags(vm.zf(), vm.sf(), vm.of(), cf, vm.pf());
     vm.set_eip(cursor + 1);
     Ok(())
 }
 
 pub(crate) fn fwait(vm: &mut Vm, cursor: u32, _prefixes: Prefixes) -> Result<(), VmError> {
+    vm.set_eip(cursor + 1);
+    Ok(())
+}
+
+pub(crate) fn sahf(vm: &mut Vm, cursor: u32, _prefixes: Prefixes) -> Result<(), VmError> {
+    let ah = vm.reg8(REG_AH);
+    let cf = (ah & 0x01) != 0;
+    let pf = (ah & 0x04) != 0;
+    let zf = (ah & 0x40) != 0;
+    let sf = (ah & 0x80) != 0;
+    let of = vm.of();
+    vm.set_flags(zf, sf, of, cf, pf);
+    vm.set_eip(cursor + 1);
+    Ok(())
+}
+
+pub(crate) fn lahf(vm: &mut Vm, cursor: u32, _prefixes: Prefixes) -> Result<(), VmError> {
+    let mut ah: u8 = 0x02;
+    if vm.cf() {
+        ah |= 0x01;
+    }
+    if vm.pf() {
+        ah |= 0x04;
+    }
+    if vm.zf() {
+        ah |= 0x40;
+    }
+    if vm.sf() {
+        ah |= 0x80;
+    }
+    vm.set_reg8(REG_AH, ah);
     vm.set_eip(cursor + 1);
     Ok(())
 }

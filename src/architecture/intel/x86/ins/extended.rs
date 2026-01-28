@@ -4,7 +4,7 @@ use crate::vm::{Vm, VmError};
 
 use super::core::Prefixes;
 use super::mnemonic::ExtendedOpcode;
-use super::{atomic, bit, control, imul, mov, sse, system};
+use super::{atomic, bit, control, imul, mov, shift, sse, system};
 
 pub(crate) fn exec(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), VmError> {
     let ext = vm.read_u8(cursor + 1)?;
@@ -60,6 +60,18 @@ pub(crate) fn exec(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), V
 
         // Bit operations
         BitGroup => bit::group_ba(vm, cursor, prefixes),
+        BtRm32R32 => bit::bt_rm32_r32(vm, cursor, prefixes),
+        BtsRm32R32 => bit::bts_rm32_r32(vm, cursor, prefixes),
+        BtrRm32R32 => bit::btr_rm32_r32(vm, cursor, prefixes),
+        BtcRm32R32 => bit::btc_rm32_r32(vm, cursor, prefixes),
+        BsfRm32R32 => bit::bsf_r32_rm32(vm, cursor, prefixes),
+        BsrRm32R32 => bit::bsr_r32_rm32(vm, cursor, prefixes),
+
+        // Double-precision shifts
+        ShldImm8 => shift::shld_rm_r32_imm8(vm, cursor, prefixes),
+        ShldCl => shift::shld_rm_r32_cl(vm, cursor, prefixes),
+        ShrdImm8 => shift::shrd_rm_r32_imm8(vm, cursor, prefixes),
+        ShrdCl => shift::shrd_rm_r32_cl(vm, cursor, prefixes),
     }
 }
 

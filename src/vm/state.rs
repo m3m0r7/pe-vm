@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use crate::architecture::intel::x86::X86Executor;
@@ -91,12 +91,78 @@ pub(crate) struct AtlStringMgr {
 #[derive(Debug, Clone)]
 pub(crate) struct PendingThread {
     pub(crate) handle: u32,
+    pub(crate) thread_id: u32,
     pub(crate) entry: u32,
     pub(crate) param: u32,
+    pub(crate) stack_size: u32,
+    pub(crate) suspended: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThreadStatus {
+    Ready,
+    Running,
+    Suspended,
+    Exited,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ThreadContext {
+    pub(crate) regs: Registers,
+    pub(crate) flags: Flags,
+    pub(crate) xmm: [[u8; 16]; 8],
+    pub(crate) fpu: FpuState,
+    pub(crate) stack_top: u32,
+    pub(crate) stack_bottom: u32,
+    pub(crate) stack_depth: u32,
+    pub(crate) fs_base: u32,
+    pub(crate) gs_base: u32,
+    pub(crate) tls_array_ptr: u32,
+    pub(crate) tls_array_len: u32,
+    pub(crate) call_stack: Vec<CallFrame>,
+    pub(crate) status: ThreadStatus,
+    pub(crate) exit_code: Option<u32>,
+}
+
+impl ThreadContext {
+    pub(crate) fn from_vm(vm: &Vm) -> Self {
+        Self {
+            regs: vm.regs.clone(),
+            flags: vm.flags,
+            xmm: vm.xmm,
+            fpu: vm.fpu.clone(),
+            stack_top: vm.stack_top,
+            stack_bottom: vm.stack_bottom,
+            stack_depth: vm.stack_depth,
+            fs_base: vm.fs_base,
+            gs_base: vm.gs_base,
+            tls_array_ptr: vm.tls_array_ptr,
+            tls_array_len: vm.tls_array_len,
+            call_stack: vm.call_stack.clone(),
+            status: ThreadStatus::Running,
+            exit_code: None,
+        }
+    }
+
+    pub(crate) fn apply_to_vm(&self, vm: &mut Vm) {
+        vm.regs = self.regs.clone();
+        vm.flags = self.flags;
+        vm.xmm = self.xmm;
+        vm.fpu = self.fpu.clone();
+        vm.stack_top = self.stack_top;
+        vm.stack_bottom = self.stack_bottom;
+        vm.stack_depth = self.stack_depth;
+        vm.fs_base = self.fs_base;
+        vm.gs_base = self.gs_base;
+        vm.tls_array_ptr = self.tls_array_ptr;
+        vm.tls_array_len = self.tls_array_len;
+        vm.call_stack = self.call_stack.clone();
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ThreadMessage {
+    pub(crate) thread_id: u32,
     pub(crate) hwnd: u32,
     pub(crate) msg: u32,
     pub(crate) wparam: u32,
@@ -104,6 +170,35 @@ pub(crate) struct ThreadMessage {
     pub(crate) time: u32,
     pub(crate) pt_x: i32,
     pub(crate) pt_y: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UserTimer {
+    pub(crate) thread_id: u32,
+    pub(crate) hwnd: u32,
+    pub(crate) id: u32,
+    pub(crate) elapse_ms: u32,
+    pub(crate) callback: u32,
+    pub(crate) next_fire: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TimerQueueTimer {
+    pub(crate) callback: u32,
+    pub(crate) param: u32,
+    pub(crate) period_ms: u32,
+    pub(crate) next_fire: u64,
+    #[allow(dead_code)]
+    pub(crate) flags: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WinMmTimer {
+    pub(crate) callback: u32,
+    pub(crate) user: u32,
+    pub(crate) period_ms: u32,
+    pub(crate) next_fire: u64,
+    pub(crate) flags: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -140,7 +235,9 @@ pub struct Vm {
     // Minimal SSE state for XMM register operations.
     pub(super) xmm: [[u8; 16]; 8],
     pub(super) flags: Flags,
+    pub(super) host_skip_restore: bool,
     pub(crate) stack_top: u32,
+    pub(crate) stack_bottom: u32,
     pub(super) stack_depth: u32,
     pub(super) heap_start: usize,
     pub(super) heap_end: usize,
@@ -156,9 +253,16 @@ pub struct Vm {
     pub(super) resource_sizes: HashMap<u32, u32>,
     pub(super) dispatch_instance: Option<u32>,
     pub(super) last_com_out_params: Vec<ComOutParam>,
-    pub(super) last_error: u32,
+    pub(super) last_error: HashMap<u32, u32>,
+    pub(super) last_error_cache_tid: u32,
+    pub(super) last_error_cache_value: u32,
+    pub(super) errno_addr: u32,
+    pub(super) doserrno_addr: u32,
     pub(super) main_module: Option<u32>,
     pub(super) modules: Vec<LoadedModule>,
+    pub(super) virtual_modules: HashMap<u32, String>,
+    pub(super) virtual_module_allowlist: HashSet<String>,
+    pub(super) virtual_next_handle: u32,
     pub(super) registry_handles: HashMap<u32, String>,
     pub(super) registry_next_handle: u32,
     pub(super) file_handles: HashMap<u32, FileHandle>,
@@ -169,11 +273,24 @@ pub struct Vm {
     pub(super) find_next_handle: u32,
     pub(super) event_handles: HashMap<u32, EventHandle>,
     pub(super) event_next_handle: u32,
+    pub(super) semaphore_handles: HashMap<u32, SemaphoreHandle>,
+    pub(super) semaphore_next_handle: u32,
+    pub(super) user_timers: HashMap<(u32, u32), UserTimer>,
+    pub(super) user_timer_next_id: u32,
+    pub(super) timer_queue_timers: HashMap<u32, TimerQueueTimer>,
+    pub(super) winmm_timers: HashMap<u32, WinMmTimer>,
+    pub(super) winmm_timer_next_id: u32,
     pub(super) threadpool_timers: HashMap<u32, ThreadpoolTimer>,
     pub(super) threadpool_waits: HashMap<u32, ThreadpoolWait>,
     pub(super) threadpool_next_handle: u32,
-    pub(super) tls_values: HashMap<u32, u32>,
+    pub(super) init_once: HashMap<u32, u32>,
+    pub(super) tls_values: HashMap<u32, HashMap<u32, u32>>,
+    pub(super) tls_templates: HashMap<u32, Vec<u8>>,
     pub(super) tls_next_index: u32,
+    pub(super) tls_array_ptr: u32,
+    pub(super) tls_array_len: u32,
+    pub(super) process_id: u32,
+    pub(super) thread_id: u32,
     pub(super) unhandled_exception_filter: u32,
     pub(super) message_box_mode: MessageBoxMode,
     pub(super) onexit_tables: BTreeMap<u32, Vec<u32>>,
@@ -187,15 +304,28 @@ pub struct Vm {
     pub(super) dynamic_import_next: u32,
     pub(super) atl_string_mgr: Option<AtlStringMgr>,
     pub(super) pending_threads: Vec<PendingThread>,
+    pub(super) runnable_threads: VecDeque<u32>,
+    pub(super) threads: HashMap<u32, ThreadContext>,
+    pub(super) waiting_threads: HashSet<u32>,
+    pub(super) scheduler_active: bool,
     pub(super) next_thread_handle: u32,
     pub(super) thread_messages: VecDeque<ThreadMessage>,
     pub(super) stdout: Arc<Mutex<Vec<u8>>>,
     pub(super) executor: X86Executor,
     pub(super) fpu: FpuState,
+    pub(crate) call_stack: Vec<CallFrame>,
     // File mapping support
     pub(super) file_mappings: HashMap<u32, FileMapping>,
     pub(super) file_mapping_next_handle: u32,
     pub(super) mapped_views: HashMap<u32, MappedView>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallFrame {
+    pub(crate) return_eip: u32,
+    pub(crate) esp_before: u32,
+    pub(crate) call_site: u32,
+    pub(crate) target: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -235,9 +365,20 @@ pub(crate) struct EventHandle {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct SemaphoreHandle {
+    pub(crate) count: i32,
+    pub(crate) max: i32,
+    pub(crate) name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub(crate) struct FileMapping {
     pub(crate) file_handle: u32,
     pub(crate) size: usize,
+    pub(crate) file_path: Option<String>,
+    pub(crate) writable: bool,
+    pub(crate) pagefile: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -246,6 +387,7 @@ pub(crate) struct MappedView {
     pub(crate) mapping_handle: u32,
     pub(crate) base_addr: u32,
     pub(crate) size: usize,
+    pub(crate) offset: usize,
 }
 
 impl Vm {
@@ -293,6 +435,14 @@ impl Vm {
         }
         self.fpu.stack[idx] = value;
         Ok(())
+    }
+
+    pub(crate) fn fpu_dec_top(&mut self) {
+        self.fpu.top = self.fpu.top.wrapping_sub(1) & 7;
+    }
+
+    pub(crate) fn fpu_inc_top(&mut self) {
+        self.fpu.top = (self.fpu.top + 1) & 7;
     }
 
     pub(crate) fn fpu_control(&self) -> u16 {

@@ -5,6 +5,7 @@ pub const DLL_NAME: &str = "USERENV.dll";
 use crate::vm::Vm;
 
 fn create_environment_block(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "CreateEnvironmentBlock");
     let (out_ptr, _token, _inherit) = vm_args!(vm, stack_ptr; u32, u32, u32);
     if out_ptr == 0 {
         return 0;
@@ -18,6 +19,7 @@ fn create_environment_block(vm: &mut Vm, stack_ptr: u32) -> u32 {
 }
 
 fn destroy_environment_block(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "DestroyEnvironmentBlock");
     let (env_ptr,) = vm_args!(vm, stack_ptr; u32);
     if env_ptr != 0 {
         let _ = vm.heap_free(env_ptr);

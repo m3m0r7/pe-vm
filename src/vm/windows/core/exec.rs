@@ -13,6 +13,9 @@ use crate::vm::*;
 use crate::vm::state::EventHandle;
 
 const NESTED_STACK_SLICE_SIZE: u32 = 0x20000;
+const DEFAULT_THREAD_SLICE_STEPS: u64 = 50_000;
+const DEFAULT_THREAD_STACK_SIZE: usize = 0x200000;
+const THREAD_TEB_SIZE: usize = 0x1000;
 static TRACE_EIP_ONCE_HIT: AtomicBool = AtomicBool::new(false);
 static FAST_REPEAT_LOGGED: AtomicBool = AtomicBool::new(false);
 static FAST_PUTC_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -49,12 +52,36 @@ static FAST_INDEXED_COPY_ECX_LOGGED: AtomicBool = AtomicBool::new(false);
 static FAST_INDEXED_COPY_ESI_LOGGED: AtomicBool = AtomicBool::new(false);
 static FAST_MEMCPY_LOOP_LOGGED: AtomicBool = AtomicBool::new(false);
 static FAST_MEMSET_LOOP_LOGGED: AtomicBool = AtomicBool::new(false);
+static FAST_BYTE_TO_WIDE_LOGGED: AtomicBool = AtomicBool::new(false);
+static FAST_TLS_GET_CACHED_LOGGED: AtomicBool = AtomicBool::new(false);
+static FAST_SPIN_XCHG_LOGGED: AtomicBool = AtomicBool::new(false);
+static FAST_POW_DOUBLE_LOGGED: AtomicBool = AtomicBool::new(false);
 static FAST_CRLF_LOGGED: AtomicBool = AtomicBool::new(false);
 static FAST_CHKSTK_LOGGED: AtomicBool = AtomicBool::new(false);
 static FAST_ATOMIC_ADDREF_LOGGED: AtomicBool = AtomicBool::new(false);
 static FAST_ATOMIC_RELEASE_LOGGED: AtomicBool = AtomicBool::new(false);
 static FAST_PTR_CHAIN_LOGGED: AtomicBool = AtomicBool::new(false);
 static FAST_MBSCHR_LOGGED: AtomicBool = AtomicBool::new(false);
+static STACK_OVERFLOW_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn should_log_spin_wait(ptr: u32) -> bool {
+    static SEEN: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+    let mut guard = SEEN
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.contains(&ptr) {
+        return false;
+    }
+    guard.insert(ptr);
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExecuteOutcome {
+    Exited,
+    Yielded,
+}
 
 impl Vm {
     pub fn call_export(&mut self, pe: &PeFile, name: &str) -> Result<(), VmError> {
@@ -102,22 +129,47 @@ impl Vm {
     }
 
     pub fn execute(&mut self, entry: u32) -> Result<(), VmError> {
+        match self.execute_internal(Some(entry), None)? {
+            ExecuteOutcome::Exited | ExecuteOutcome::Yielded => Ok(()),
+        }
+    }
+
+    fn execute_slice(&mut self, max_steps: u64) -> Result<ExecuteOutcome, VmError> {
+        self.execute_internal(None, Some(max_steps))
+    }
+
+    fn execute_internal(
+        &mut self,
+        entry: Option<u32>,
+        max_steps: Option<u64>,
+    ) -> Result<ExecuteOutcome, VmError> {
         if self.memory.is_empty() {
             return Err(VmError::NoImage);
         }
-        self.regs.eip = entry;
-        self.push(0)?;
+        if let Some(entry) = entry {
+            self.regs.eip = entry;
+            self.push(0)?;
+        }
 
         let limit = self.config.execution_limit_value();
+        let pump_every = parse_env_u64("PE_VM_PUMP_TIMERS_EVERY").unwrap_or(10_000);
         let mut steps = 0u64;
         let mut thread_tick = 0u64;
         let mut hot = HotTracker::new();
         let mut fast_hotspot = FastHotspot::new(self);
         while self.regs.eip != 0 {
+            let last_eip = self.regs.eip;
             hot.sample(self, steps);
             hot.report_if_due(self, steps);
             if fast_hotspot.try_execute(self, steps) {
                 steps = steps.wrapping_add(1);
+                trace_stack_overflow(self, last_eip);
+                if let Some(max) = max_steps {
+                    if steps >= max {
+                        hot.report(self, "yield");
+                        return Ok(ExecuteOutcome::Yielded);
+                    }
+                }
                 continue;
             }
             if block_cache_try_execute(
@@ -128,6 +180,13 @@ impl Vm {
                 &mut fast_hotspot,
                 limit,
             )? {
+                trace_stack_overflow(self, last_eip);
+                if let Some(max) = max_steps {
+                    if steps >= max {
+                        hot.report(self, "yield");
+                        return Ok(ExecuteOutcome::Yielded);
+                    }
+                }
                 continue;
             }
             trace_eip_if_needed(self);
@@ -137,7 +196,17 @@ impl Vm {
                 return Err(handle_step_error(self, err, &mut hot));
             }
             steps += 1;
-            if !self.pending_threads.is_empty() {
+            trace_stack_overflow(self, last_eip);
+            if pump_every > 0 && steps % pump_every == 0 {
+                self.pump_timers();
+            }
+            if let Some(max) = max_steps {
+                if steps >= max {
+                    hot.report(self, "yield");
+                    return Ok(ExecuteOutcome::Yielded);
+                }
+            }
+            if has_scheduled_threads(self) && !self.scheduler_active {
                 thread_tick = thread_tick.wrapping_add(1);
                 if thread_tick >= 10_000 {
                     thread_tick = 0;
@@ -147,10 +216,58 @@ impl Vm {
         }
 
         hot.report(self, "exit");
-        Ok(())
+        Ok(ExecuteOutcome::Exited)
     }
 
-    pub(crate) fn queue_thread(&mut self, entry: u32, param: u32) -> u32 {
+    fn init_thread_context(
+        &mut self,
+        task: &PendingThread,
+    ) -> Result<crate::vm::state::ThreadContext, VmError> {
+        let stack_size = if task.stack_size == 0 {
+            DEFAULT_THREAD_STACK_SIZE
+        } else {
+            task.stack_size as usize
+        };
+        let stack_base = self.heap_alloc(stack_size);
+        if stack_base == 0 {
+            return Err(VmError::OutOfMemory);
+        }
+        let stack_top = stack_base.wrapping_add(stack_size as u32);
+        let stack_bottom = stack_base;
+        let fs_base = alloc_thread_teb(self, stack_top, stack_bottom, task.thread_id);
+        let mut regs = Registers::default();
+        regs.eip = task.entry;
+        let mut esp = stack_top;
+        esp = esp.wrapping_sub(4);
+        self.write_u32(esp, task.param)?;
+        esp = esp.wrapping_sub(4);
+        self.write_u32(esp, 0)?;
+        regs.esp = esp;
+        Ok(crate::vm::state::ThreadContext {
+            regs,
+            flags: Flags::default(),
+            xmm: [[0u8; 16]; 8],
+            fpu: crate::vm::state::FpuState::default(),
+            stack_top,
+            stack_bottom,
+            stack_depth: 0,
+            fs_base,
+            gs_base: 0,
+            tls_array_ptr: 0,
+            tls_array_len: 0,
+            call_stack: Vec::new(),
+            status: crate::vm::state::ThreadStatus::Ready,
+            exit_code: None,
+        })
+    }
+
+    pub(crate) fn queue_thread(
+        &mut self,
+        entry: u32,
+        param: u32,
+        stack_size: u32,
+        suspended: bool,
+    ) -> u32 {
         let handle = self.next_thread_handle;
         self.next_thread_handle = self.next_thread_handle.wrapping_add(1);
         self.event_handles.insert(
@@ -161,48 +278,189 @@ impl Vm {
                 name: None,
             },
         );
-        self.pending_threads.push(PendingThread { handle, entry, param });
+        let task = PendingThread {
+            handle,
+            thread_id: handle,
+            entry,
+            param,
+            stack_size,
+            suspended,
+        };
+        if suspended {
+            self.ensure_tls_thread(task.thread_id);
+            if let Ok(mut ctx) = self.init_thread_context(&task) {
+                ctx.status = crate::vm::state::ThreadStatus::Suspended;
+                self.threads.insert(task.thread_id, ctx);
+            } else {
+                self.pending_threads.push(task);
+            }
+        } else {
+            self.pending_threads.push(task);
+        }
         handle
     }
 
     pub fn run_pending_threads(&mut self) -> usize {
-        if self.pending_threads.is_empty() {
+        self.run_pending_threads_internal(false)
+    }
+
+    pub(crate) fn run_pending_threads_allow_nested(&mut self) -> usize {
+        self.run_pending_threads_internal(true)
+    }
+
+    fn run_pending_threads_internal(&mut self, allow_nested: bool) -> usize {
+        if self.scheduler_active && !allow_nested {
+            return 0;
+        }
+        self.pump_timers();
+        if self.pending_threads.is_empty() && self.runnable_threads.is_empty() && !allow_nested {
             return 0;
         }
         let tasks = std::mem::take(&mut self.pending_threads);
-        let count = tasks.len();
+        let prev_thread_id = self.thread_id();
+        let current_ctx = crate::vm::state::ThreadContext::from_vm(self);
+        self.threads.insert(prev_thread_id, current_ctx);
+        if allow_nested {
+            let mut extra_threads = Vec::new();
+            for (thread_id, ctx) in self.threads.iter() {
+                if *thread_id == prev_thread_id {
+                    continue;
+                }
+                if self.is_thread_waiting(*thread_id) {
+                    continue;
+                }
+                if matches!(
+                    ctx.status,
+                    crate::vm::state::ThreadStatus::Running | crate::vm::state::ThreadStatus::Ready
+                ) {
+                    let already = self
+                        .runnable_threads
+                        .iter()
+                        .any(|id| *id == *thread_id);
+                    if !already {
+                        extra_threads.push(*thread_id);
+                    }
+                }
+            }
+            for thread_id in extra_threads {
+                self.runnable_threads.push_back(thread_id);
+            }
+        }
+        let count = tasks.len() + self.runnable_threads.len();
+        if count == 0 {
+            return 0;
+        }
         let trace_threads = std::env::var("PE_VM_TRACE_THREADS").is_ok();
         if trace_threads {
             eprintln!("[pe_vm] run_pending_threads count={count}");
         }
+
         for task in tasks {
             if trace_threads {
                 eprintln!(
-                    "[pe_vm] thread start handle=0x{:08X} entry=0x{:08X} param=0x{:08X}",
+                    "[pe_vm] thread create handle=0x{:08X} entry=0x{:08X} param=0x{:08X}",
                     task.handle, task.entry, task.param
                 );
             }
-            match self.execute_at_with_stack(task.entry, &[Value::U32(task.param)]) {
-                Ok(eax) => {
-                    if trace_threads {
-                        eprintln!(
-                            "[pe_vm] thread exit handle=0x{:08X} entry=0x{:08X} eax=0x{eax:08X}",
-                            task.handle, task.entry
-                        );
-                    }
+            if let Ok(mut ctx) = self.init_thread_context(&task) {
+                if task.suspended {
+                    ctx.status = crate::vm::state::ThreadStatus::Suspended;
                 }
-                Err(err) => {
-                    if trace_threads {
-                        eprintln!(
-                            "[pe_vm] thread error handle=0x{:08X} entry=0x{:08X} err={err}",
-                            task.handle, task.entry
-                        );
-                    }
+                self.threads.insert(task.thread_id, ctx);
+                if !task.suspended {
+                    self.runnable_threads.push_back(task.thread_id);
                 }
-            }
-            if let Some(event) = self.event_handles.get_mut(&task.handle) {
+            } else if let Some(event) = self.event_handles.get_mut(&task.handle) {
                 event.signaled = true;
             }
+        }
+
+        let mut nested_budget = if allow_nested {
+            self.runnable_threads.len()
+        } else {
+            usize::MAX
+        };
+
+        let prev_scheduler = self.scheduler_active;
+        self.scheduler_active = true;
+        while let Some(thread_id) = self.runnable_threads.pop_front() {
+            let Some(mut ctx) = self.threads.get(&thread_id).cloned() else {
+                continue;
+            };
+            if matches!(
+                ctx.status,
+                crate::vm::state::ThreadStatus::Exited | crate::vm::state::ThreadStatus::Suspended
+            ) {
+                continue;
+            }
+            if ctx.status == crate::vm::state::ThreadStatus::Ready {
+                self.set_thread_id(thread_id);
+                ctx.apply_to_vm(self);
+                self.ensure_tls_thread(thread_id);
+                self.init_tls_for_thread(thread_id);
+                let _ = self.run_thread_attach();
+                ctx = crate::vm::state::ThreadContext::from_vm(self);
+                ctx.status = crate::vm::state::ThreadStatus::Running;
+                self.threads.insert(thread_id, ctx.clone());
+            }
+            if trace_threads {
+                eprintln!(
+                    "[pe_vm] thread slice handle=0x{:08X} eip=0x{:08X}",
+                    thread_id, ctx.regs.eip
+                );
+            }
+            self.set_thread_id(thread_id);
+            ctx.apply_to_vm(self);
+            self.ensure_tls_thread(thread_id);
+            self.init_tls_for_thread(thread_id);
+            let outcome = self.execute_slice(thread_slice_steps());
+            let mut updated = crate::vm::state::ThreadContext::from_vm(self);
+            match outcome {
+                Ok(ExecuteOutcome::Exited) => {
+                    updated.status = crate::vm::state::ThreadStatus::Exited;
+                    updated.exit_code = Some(self.regs.eax);
+                    if trace_threads {
+                        eprintln!(
+                            "[pe_vm] thread exit handle=0x{:08X} eax=0x{:08X}",
+                            thread_id, self.regs.eax
+                        );
+                    }
+                    if let Some(event) = self.event_handles.get_mut(&thread_id) {
+                        event.signaled = true;
+                    }
+                }
+                Ok(ExecuteOutcome::Yielded) => {
+                    updated.status = crate::vm::state::ThreadStatus::Running;
+                    self.runnable_threads.push_back(thread_id);
+                }
+                Err(err) => {
+                    updated.status = crate::vm::state::ThreadStatus::Exited;
+                    updated.exit_code = Some(self.regs.eax);
+                    if trace_threads {
+                        eprintln!(
+                            "[pe_vm] thread error handle=0x{:08X} err={err}",
+                            thread_id
+                        );
+                    }
+                    if let Some(event) = self.event_handles.get_mut(&thread_id) {
+                        event.signaled = true;
+                    }
+                }
+            }
+            self.threads.insert(thread_id, updated);
+            if allow_nested {
+                if nested_budget > 0 {
+                    nested_budget -= 1;
+                }
+                if nested_budget == 0 {
+                    break;
+                }
+            }
+        }
+        self.scheduler_active = prev_scheduler;
+        self.set_thread_id(prev_thread_id);
+        if let Some(ctx) = self.threads.get(&prev_thread_id).cloned() {
+            ctx.apply_to_vm(self);
         }
         count
     }
@@ -217,6 +475,7 @@ impl Vm {
         let saved_xmm = self.xmm;
         let saved_stack_top = self.stack_top;
         let saved_stack_depth = self.stack_depth;
+        let saved_call_stack = std::mem::take(&mut self.call_stack);
 
         let result = (|| {
             if self.stack_top == 0 {
@@ -234,7 +493,7 @@ impl Vm {
             let stack_bottom = stack_top
                 .checked_sub(NESTED_STACK_SLICE_SIZE)
                 .ok_or(VmError::OutOfMemory)?;
-            let stack_base = self.base + self.heap_end as u32;
+            let stack_base = self.stack_bottom;
             if stack_bottom < stack_base {
                 return Err(VmError::OutOfMemory);
             }
@@ -256,7 +515,26 @@ impl Vm {
                 }
                 eprintln!("{line}");
             }
-            self.execute(entry)?;
+            if std::env::var("PE_VM_TRACE_EXEC_SLICE").is_ok() {
+                let max_steps =
+                    parse_env_u64("PE_VM_TRACE_EXEC_SLICE_STEPS").unwrap_or(100_000).max(1);
+                self.regs.eip = entry;
+                self.push(0)?;
+                loop {
+                    match self.execute_slice(max_steps)? {
+                        ExecuteOutcome::Exited => break,
+                        ExecuteOutcome::Yielded => {
+                            eprintln!(
+                                "[pe_vm] exec slice yield eip={} eax=0x{:08X}",
+                                format_eip(self, self.regs.eip),
+                                self.regs.eax
+                            );
+                        }
+                    }
+                }
+            } else {
+                self.execute(entry)?;
+            }
             Ok(self.regs.eax)
         })();
 
@@ -265,6 +543,7 @@ impl Vm {
         self.xmm = saved_xmm;
         self.stack_top = saved_stack_top;
         self.stack_depth = saved_stack_depth;
+        self.call_stack = saved_call_stack;
 
         result
     }
@@ -297,7 +576,7 @@ impl Vm {
             let stack_bottom = stack_top
                 .checked_sub(NESTED_STACK_SLICE_SIZE)
                 .ok_or(VmError::OutOfMemory)?;
-            let stack_base = self.base + self.heap_end as u32;
+            let stack_base = self.stack_bottom;
             if stack_bottom < stack_base {
                 return Err(VmError::OutOfMemory);
             }
@@ -336,8 +615,17 @@ impl Vm {
     pub(crate) fn call_host(&mut self, host: HostFunction, return_eip: u32) -> Result<(), VmError> {
         self.push(return_eip)?;
         let stack_ptr = self.regs.esp;
+        let saved = (self.regs.ebx, self.regs.esi, self.regs.edi, self.regs.ebp);
         let ret = (host.func)(self, stack_ptr);
         self.regs.eax = ret;
+        if self.host_skip_restore {
+            self.host_skip_restore = false;
+        } else {
+            self.regs.ebx = saved.0;
+            self.regs.esi = saved.1;
+            self.regs.edi = saved.2;
+            self.regs.ebp = saved.3;
+        }
         let ret_addr = self.pop()?;
         self.regs.esp = self.regs.esp.wrapping_add(host.stack_cleanup);
         self.regs.eip = ret_addr;
@@ -345,13 +633,72 @@ impl Vm {
     }
 
     pub(crate) fn call_host_tail(&mut self, host: HostFunction) -> Result<(), VmError> {
+        let cursor = self.regs.eip;
         let stack_ptr = self.regs.esp;
+        let saved = (self.regs.ebx, self.regs.esi, self.regs.edi, self.regs.ebp);
         let ret = (host.func)(self, stack_ptr);
         self.regs.eax = ret;
+        if self.host_skip_restore {
+            self.host_skip_restore = false;
+        } else {
+            self.regs.ebx = saved.0;
+            self.regs.esi = saved.1;
+            self.regs.edi = saved.2;
+            self.regs.ebp = saved.3;
+        }
         let ret_addr = self.pop()?;
         self.regs.esp = self.regs.esp.wrapping_add(host.stack_cleanup);
+        self.unwind_call_stack(cursor, ret_addr, host.stack_cleanup);
         self.regs.eip = ret_addr;
         Ok(())
+    }
+
+    pub(crate) fn unwind_call_stack(&mut self, cursor: u32, ret: u32, imm: u32) {
+        use std::sync::OnceLock;
+        static TRACE_ALL: OnceLock<bool> = OnceLock::new();
+        if self.call_stack.is_empty() {
+            return;
+        }
+        let trace_calls = std::env::var("PE_VM_TRACE_CALL_STACK").is_ok();
+        let trace_overflow = std::env::var("PE_VM_TRACE_STACK_OVERFLOW").is_ok();
+        let trace_all =
+            *TRACE_ALL.get_or_init(|| std::env::var("PE_VM_TRACE_CALL_STACK_ALL").is_ok());
+        let Some(pos) = self
+            .call_stack
+            .iter()
+            .rposition(|frame| frame.return_eip == ret)
+        else {
+            if trace_calls && trace_all {
+                eprintln!(
+                    "[pe_vm] call_stack ret=0x{ret:08X} unmatched esp_after=0x{:08X} imm=0x{imm:04X} ret_site=0x{cursor:08X}",
+                    self.reg32(REG_ESP)
+                );
+            }
+            if trace_overflow {
+                self.call_stack.clear();
+            }
+            return;
+        };
+        if trace_calls && trace_all && pos + 1 != self.call_stack.len() {
+            eprintln!(
+                "[pe_vm] call_stack unwind ret=0x{ret:08X} skipped_frames={}",
+                self.call_stack.len() - (pos + 1)
+            );
+        }
+        let frame = self.call_stack[pos];
+        self.call_stack.truncate(pos);
+        let expected_ret = frame.return_eip;
+        let expected_esp = frame.esp_before.wrapping_add(imm);
+        let esp_after = self.reg32(REG_ESP);
+        let ret_mismatch = ret != expected_ret;
+        let esp_mismatch = esp_after != expected_esp;
+        if trace_calls && (trace_all || ret_mismatch || esp_mismatch) {
+            eprintln!(
+                "[pe_vm] call_stack ret=0x{ret:08X} expected=0x{expected_ret:08X} esp_after=0x{esp_after:08X} esp_expected=0x{expected_esp:08X} imm=0x{imm:04X} ret_site=0x{cursor:08X} call_site=0x{call_site:08X} target=0x{target:08X}",
+                call_site = frame.call_site,
+                target = frame.target
+            );
+        }
     }
 
     fn fast_putc(&mut self) -> bool {
@@ -4241,6 +4588,601 @@ impl Vm {
         true
     }
 
+    fn fast_byte_to_wide_loop(&mut self, target: u32) -> bool {
+        let trace = std::env::var("PE_VM_TRACE_FAST_BYTE_TO_WIDE").is_ok();
+        let log_skip = |reason: &str| {
+            if trace && !FAST_BYTE_TO_WIDE_LOGGED.swap(true, Ordering::SeqCst) {
+                eprintln!("[pe_vm] fast_byte_to_wide_loop skip: {reason}");
+            }
+        };
+        let (src_base, dest_base, count, dest_disp, pattern_len) = if matches_pattern_at(
+            self,
+            target,
+            &FAST_BYTE_TO_WIDE_LOOP_BYTES,
+            &FAST_BYTE_TO_WIDE_LOOP_MASK,
+        ) {
+            (self.regs.esi, self.regs.edi, self.regs.ebx, 0u32, FAST_BYTE_TO_WIDE_LOOP_BYTES.len())
+        } else if matches_pattern_at(
+            self,
+            target,
+            &FAST_BYTE_TO_WIDE_LOOP_EAX_DISP_BYTES,
+            &FAST_BYTE_TO_WIDE_LOOP_EAX_DISP_MASK,
+        ) {
+            (
+                self.regs.edi,
+                self.regs.eax,
+                self.regs.esi,
+                FAST_BYTE_TO_WIDE_LOOP_EAX_DISP,
+                FAST_BYTE_TO_WIDE_LOOP_EAX_DISP_BYTES.len(),
+            )
+        } else {
+            log_skip("pattern");
+            return false;
+        };
+        if !jnz_back_to_entry(self, target, pattern_len) {
+            log_skip("loop");
+            return false;
+        }
+        let index = self.regs.edx;
+        let limit = count;
+        if index >= limit {
+            log_skip("index");
+            return false;
+        }
+        let copy_len = (limit - index) as usize;
+        let src = match src_base.checked_add(index) {
+            Some(value) => value,
+            None => {
+                log_skip("src_overflow");
+                return false;
+            }
+        };
+        let dest_delta = match index.checked_mul(2) {
+            Some(value) => value,
+            None => {
+                log_skip("dest_overflow");
+                return false;
+            }
+        };
+        let dest_base = match dest_base.checked_add(dest_disp) {
+            Some(value) => value,
+            None => {
+                log_skip("dest_overflow");
+                return false;
+            }
+        };
+        let dest = match dest_base.checked_add(dest_delta) {
+            Some(value) => value,
+            None => {
+                log_skip("dest_overflow");
+                return false;
+            }
+        };
+        if src < self.base || dest < self.base {
+            log_skip("addr_base");
+            return false;
+        }
+        let src_offset = (src - self.base) as usize;
+        let dest_offset = (dest - self.base) as usize;
+        let dest_len = match copy_len.checked_mul(2) {
+            Some(value) => value,
+            None => {
+                log_skip("count_overflow");
+                return false;
+            }
+        };
+        let src_end = src_offset.saturating_add(copy_len);
+        let dest_end = dest_offset.saturating_add(dest_len);
+        if src_end > self.memory.len() || dest_end > self.memory.len() {
+            log_skip("range");
+            return false;
+        }
+        let mut last = 0u8;
+        let src_range = src_offset..src_offset + copy_len;
+        let dest_range = dest_offset..dest_offset + dest_len;
+        let overlap = src_range.start < dest_range.end && dest_range.start < src_range.end;
+        if !overlap && copy_len >= 4 {
+            let base = self.memory.as_ptr();
+            let base_mut = self.memory.as_mut_ptr();
+            let mut out = 0usize;
+            let mut i = 0usize;
+            unsafe {
+                while i + 4 <= copy_len {
+                    let src_ptr = base.add(src_offset + i);
+                    let x = u32::from_le_bytes([
+                        *src_ptr,
+                        *src_ptr.add(1),
+                        *src_ptr.add(2),
+                        *src_ptr.add(3),
+                    ]);
+                    let mut y = x as u64;
+                    y = (y | (y << 16)) & 0x0000_FFFF_0000_FFFF;
+                    y = (y | (y << 8)) & 0x00FF_00FF_00FF_00FF;
+                    let dst_ptr = base_mut.add(dest_offset + out);
+                    std::ptr::copy_nonoverlapping(
+                        y.to_le_bytes().as_ptr(),
+                        dst_ptr,
+                        8,
+                    );
+                    i += 4;
+                    out += 8;
+                }
+                while i < copy_len {
+                    let byte = *base.add(src_offset + i);
+                    let dst_ptr = base_mut.add(dest_offset + out);
+                    *dst_ptr = byte;
+                    *dst_ptr.add(1) = 0;
+                    out += 2;
+                    i += 1;
+                    last = byte;
+                }
+                if copy_len > 0 && i == copy_len {
+                    last = *base.add(src_offset + copy_len - 1);
+                }
+            }
+        } else {
+            for i in 0..copy_len {
+                let byte = self.memory[src_offset + i];
+                let dst = dest_offset + i.saturating_mul(2);
+                self.memory[dst] = byte;
+                self.memory[dst + 1] = 0;
+                last = byte;
+            }
+        }
+        self.regs.edx = limit;
+        self.regs.ecx = last as u32;
+        self.regs.eip = target.wrapping_add(pattern_len as u32);
+        self.set_flags(true, false, false, false, true);
+        if trace && !FAST_BYTE_TO_WIDE_LOGGED.swap(true, Ordering::SeqCst) {
+            eprintln!(
+                "[pe_vm] fast_byte_to_wide_loop addr=0x{:08X} src=0x{:08X} dest=0x{:08X} start={} end={}",
+                target,
+                src,
+                dest,
+                index,
+                limit
+            );
+        }
+        true
+    }
+
+    fn fast_tls_get_cached(&mut self, target: u32) -> bool {
+        let trace = std::env::var("PE_VM_TRACE_FAST_TLS_GET").is_ok();
+        let log_skip = |reason: &str| {
+            if trace && !FAST_TLS_GET_CACHED_LOGGED.swap(true, Ordering::SeqCst) {
+                eprintln!("[pe_vm] fast_tls_get_cached skip: {reason}");
+            }
+        };
+        if !matches_pattern_at(
+            self,
+            target,
+            &FAST_TLS_GET_CACHED_BYTES,
+            &FAST_TLS_GET_CACHED_MASK,
+        ) {
+            log_skip("pattern");
+            return false;
+        }
+        let flag_ptr = match self.read_u32(target.wrapping_add(FAST_TLS_GET_CACHED_FLAG_OFFSET)) {
+            Ok(value) => value,
+            Err(_) => {
+                log_skip("flag_ptr");
+                return false;
+            }
+        };
+        let index_ptr = match self.read_u32(target.wrapping_add(FAST_TLS_GET_CACHED_INDEX_OFFSET)) {
+            Ok(value) => value,
+            Err(_) => {
+                log_skip("index_ptr");
+                return false;
+            }
+        };
+        let init_flag = match self.read_u32(flag_ptr) {
+            Ok(value) => value,
+            Err(_) => {
+                log_skip("flag");
+                return false;
+            }
+        };
+        if init_flag != 1 {
+            log_skip("init");
+            return false;
+        }
+        let index = match self.read_u32(index_ptr) {
+            Ok(value) => value,
+            Err(_) => {
+                log_skip("index");
+                return false;
+            }
+        };
+        let value = self.tls_get(index);
+        if value == 0 {
+            log_skip("value");
+            return false;
+        }
+        let ret_addr = match self.read_u32(self.regs.esp) {
+            Ok(value) => value,
+            Err(_) => {
+                log_skip("ret");
+                return false;
+            }
+        };
+        self.regs.eax = value;
+        let zf = value == 0;
+        let sf = (value & 0x8000_0000) != 0;
+        let pf = (value as u8).count_ones().is_multiple_of(2);
+        self.set_flags(zf, sf, false, false, pf);
+        self.regs.esp = self.regs.esp.wrapping_add(4);
+        self.unwind_call_stack(target, ret_addr, 0);
+        self.regs.eip = ret_addr;
+        if trace && !FAST_TLS_GET_CACHED_LOGGED.swap(true, Ordering::SeqCst) {
+            eprintln!(
+                "[pe_vm] fast_tls_get_cached addr=0x{:08X} index=0x{:08X} value=0x{:08X}",
+                target, index, value
+            );
+        }
+        true
+    }
+
+    fn fast_tls_storage_set(&mut self, target: u32) -> bool {
+        let trace = std::env::var("PE_VM_TRACE_FAST_TLS_STORAGE").is_ok();
+        let log_skip = |reason: &str| {
+            if trace {
+                eprintln!("[pe_vm] fast_tls_storage_set skip: {reason}");
+            }
+        };
+        if !matches_pattern_at(
+            self,
+            target,
+            &FAST_TLS_STORAGE_SET_BYTES,
+            &FAST_TLS_STORAGE_SET_MASK,
+        ) {
+            log_skip("pattern");
+            return false;
+        }
+        let index = match self.read_u32(self.regs.esp.wrapping_add(4)) {
+            Ok(value) => value,
+            Err(_) => {
+                log_skip("arg_index");
+                return false;
+            }
+        };
+        let value = match self.read_u32(self.regs.esp.wrapping_add(8)) {
+            Ok(value) => value,
+            Err(_) => {
+                log_skip("arg_value");
+                return false;
+            }
+        };
+        let saved_error = self.last_error();
+        let call_site = target.wrapping_add(FAST_TLS_STORAGE_SET_TLS_CALL_OFFSET);
+        let rel = match self.read_u32(call_site.wrapping_add(1)) {
+            Ok(value) => value as i32,
+            Err(_) => {
+                log_skip("tls_call_rel");
+                return false;
+            }
+        };
+        let tls_fn = call_site
+            .wrapping_add(5)
+            .wrapping_add(rel as u32);
+        if !matches_pattern_at(
+            self,
+            tls_fn,
+            &FAST_TLS_GET_CACHED_BYTES,
+            &FAST_TLS_GET_CACHED_MASK,
+        ) {
+            log_skip("tls_pattern");
+            return false;
+        }
+        let flag_ptr = match self.read_u32(tls_fn.wrapping_add(FAST_TLS_GET_CACHED_FLAG_OFFSET)) {
+            Ok(value) => value,
+            Err(_) => {
+                log_skip("tls_flag_ptr");
+                return false;
+            }
+        };
+        let index_ptr = match self.read_u32(tls_fn.wrapping_add(FAST_TLS_GET_CACHED_INDEX_OFFSET))
+        {
+            Ok(value) => value,
+            Err(_) => {
+                log_skip("tls_index_ptr");
+                return false;
+            }
+        };
+        let init_flag = match self.read_u32(flag_ptr) {
+            Ok(value) => value,
+            Err(_) => {
+                log_skip("tls_flag");
+                return false;
+            }
+        };
+        if init_flag != 1 {
+            log_skip("tls_init");
+            return false;
+        }
+        let tls_index = match self.read_u32(index_ptr) {
+            Ok(value) => value,
+            Err(_) => {
+                log_skip("tls_index");
+                return false;
+            }
+        };
+        let thread_data = self.tls_get(tls_index);
+        if thread_data == 0 {
+            log_skip("tls_value");
+            return false;
+        }
+        let capacity = self
+            .read_u32_fast(thread_data.wrapping_add(0x28))
+            .or_else(|| self.read_u32(thread_data.wrapping_add(0x28)).ok())
+            .unwrap_or(0);
+        if index >= capacity {
+            log_skip("capacity");
+            return false;
+        }
+        let lock_ptr = thread_data.wrapping_add(0x38);
+        let lock_val = self
+            .read_u32_fast(lock_ptr)
+            .or_else(|| self.read_u32(lock_ptr).ok())
+            .unwrap_or(0);
+        if lock_val == 0 {
+            log_skip("lock_busy");
+            return false;
+        }
+        if !self.write_u32_fast(lock_ptr, 0) && self.write_u32(lock_ptr, 0).is_err() {
+            log_skip("lock_store");
+            return false;
+        }
+        let release_lock = |vm: &mut Vm| {
+            if !vm.write_u32_fast(lock_ptr, 0xFFFF_FFFF) {
+                let _ = vm.write_u32(lock_ptr, 0xFFFF_FFFF);
+            }
+        };
+        let capacity = self
+            .read_u32_fast(thread_data.wrapping_add(0x28))
+            .or_else(|| self.read_u32(thread_data.wrapping_add(0x28)).ok())
+            .unwrap_or(0);
+        if index >= capacity {
+            release_lock(self);
+            log_skip("capacity_locked");
+            return false;
+        }
+        let data_ptr = match self
+            .read_u32_fast(thread_data.wrapping_add(0x2C))
+            .or_else(|| self.read_u32(thread_data.wrapping_add(0x2C)).ok())
+        {
+            Some(value) => value,
+            None => {
+                release_lock(self);
+                log_skip("data_ptr");
+                return false;
+            }
+        };
+        let flags_ptr = match self
+            .read_u32_fast(thread_data.wrapping_add(0x30))
+            .or_else(|| self.read_u32(thread_data.wrapping_add(0x30)).ok())
+        {
+            Some(value) => value,
+            None => {
+                release_lock(self);
+                log_skip("flags_ptr");
+                return false;
+            }
+        };
+        let slot = match index.checked_mul(4) {
+            Some(offset) => data_ptr.wrapping_add(offset),
+            None => {
+                release_lock(self);
+                log_skip("slot_overflow");
+                return false;
+            }
+        };
+        if self.write_u32(slot, value).is_err() {
+            release_lock(self);
+            log_skip("write_value");
+            return false;
+        }
+        if self
+            .write_u8(flags_ptr.wrapping_add(index), 1)
+            .is_err()
+        {
+            release_lock(self);
+            log_skip("write_flag");
+            return false;
+        }
+        release_lock(self);
+        self.set_last_error(saved_error);
+        let ret_addr = match self.read_u32(self.regs.esp) {
+            Ok(value) => value,
+            Err(_) => {
+                log_skip("ret");
+                return false;
+            }
+        };
+        self.regs.eax = 0;
+        self.set_flags(true, false, false, false, true);
+        self.regs.esp = self.regs.esp.wrapping_add(4);
+        self.unwind_call_stack(target, ret_addr, 0);
+        self.regs.eip = ret_addr;
+        if trace {
+            eprintln!(
+                "[pe_vm] fast_tls_storage_set addr=0x{:08X} index={} value=0x{:08X}",
+                target, index, value
+            );
+        }
+        true
+    }
+
+    fn fast_spin_xchg(&mut self, target: u32) -> bool {
+        let trace = std::env::var("PE_VM_TRACE_FAST_SPIN_XCHG").is_ok();
+        let trace_wait = std::env::var("PE_VM_TRACE_FAST_SPIN_WAIT").is_ok();
+        let wait_log_after = parse_env_usize("PE_VM_FAST_SPIN_WAIT_LOG").unwrap_or(1_000_000);
+        let log_skip = |reason: &str| {
+            if trace && !FAST_SPIN_XCHG_LOGGED.swap(true, Ordering::SeqCst) {
+                eprintln!("[pe_vm] fast_spin_xchg skip: {reason}");
+            }
+        };
+        if !matches_pattern_at(self, target, &FAST_SPIN_XCHG_BYTES, &FAST_SPIN_XCHG_MASK) {
+            log_skip("pattern");
+            return false;
+        }
+        let ptr = match self.read_u32(self.regs.esp.wrapping_add(4)) {
+            Ok(value) => value,
+            Err(_) => {
+                log_skip("arg");
+                return false;
+            }
+        };
+        let mut old = match self.read_u32_fast(ptr) {
+            Some(value) => value,
+            None => match self.read_u32(ptr) {
+                Ok(value) => value,
+                Err(_) => {
+                    log_skip("load");
+                    return false;
+                }
+            },
+        };
+        if old == 0 {
+            let max_spins = parse_env_usize("PE_VM_FAST_SPIN_XCHG_MAX").unwrap_or(1024).max(1);
+            let mut yield_every =
+                parse_env_usize("PE_VM_FAST_SPIN_XCHG_YIELD_EVERY").unwrap_or(64).max(1);
+            if self.scheduler_active {
+                yield_every = yield_every.min(8);
+            }
+            let mut spins = 0usize;
+            loop {
+                let value = match self.read_u32_fast(ptr) {
+                    Some(value) => value,
+                    None => match self.read_u32(ptr) {
+                        Ok(value) => value,
+                        Err(_) => {
+                            log_skip("load");
+                            return false;
+                        }
+                    },
+                };
+                if value != 0 {
+                    old = value;
+                    break;
+                }
+                spins = spins.saturating_add(1);
+                if trace_wait && spins >= wait_log_after && should_log_spin_wait(ptr) {
+                    let ret_addr = self.read_u32(self.regs.esp).unwrap_or(0);
+                    eprintln!(
+                        "[pe_vm] fast_spin_xchg wait ptr=0x{ptr:08X} tid=0x{tid:08X} eip=0x{eip:08X} ret=0x{ret_addr:08X}",
+                        tid = self.thread_id(),
+                        eip = target
+                    );
+                }
+                if spins % yield_every == 0 {
+                    self.pump_timers();
+                    if has_scheduled_threads(self) {
+                        if self.scheduler_active {
+                            let _ = self.run_pending_threads_allow_nested();
+                        } else {
+                            let _ = self.run_pending_threads();
+                        }
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                if spins >= max_spins {
+                    self.pump_timers();
+                    if has_scheduled_threads(self) {
+                        if self.scheduler_active {
+                            let _ = self.run_pending_threads_allow_nested();
+                        } else {
+                            let _ = self.run_pending_threads();
+                        }
+                        self.pump_timers();
+                        spins = 0;
+                        continue;
+                    }
+                    log_skip("busy");
+                    return false;
+                }
+            }
+        }
+        if !self.write_u32_fast(ptr, 0) && self.write_u32(ptr, 0).is_err() {
+            log_skip("store");
+            return false;
+        }
+        let ret_addr = match self.read_u32(self.regs.esp) {
+            Ok(value) => value,
+            Err(_) => {
+                log_skip("ret");
+                return false;
+            }
+        };
+        self.regs.ecx = 0;
+        self.regs.edx = old;
+        self.regs.eax = 0;
+        self.set_flags(true, false, false, false, true);
+        self.regs.esp = self.regs.esp.wrapping_add(4);
+        self.unwind_call_stack(target, ret_addr, 0);
+        self.regs.eip = ret_addr;
+        if trace && !FAST_SPIN_XCHG_LOGGED.swap(true, Ordering::SeqCst) {
+            eprintln!(
+                "[pe_vm] fast_spin_xchg addr=0x{:08X} ptr=0x{:08X} old=0x{:08X}",
+                target, ptr, old
+            );
+        }
+        true
+    }
+
+    fn fast_pow_double(&mut self, target: u32) -> bool {
+        let trace = std::env::var("PE_VM_TRACE_FAST_POW").is_ok();
+        let log_skip = |reason: &str| {
+            if trace && !FAST_POW_DOUBLE_LOGGED.swap(true, Ordering::SeqCst) {
+                eprintln!("[pe_vm] fast_pow_double skip: {reason}");
+            }
+        };
+        if !matches_pattern_at(self, target, &FAST_POW_DOUBLE_BYTES, &FAST_POW_DOUBLE_MASK) {
+            log_skip("pattern");
+            return false;
+        }
+        let esp = self.regs.esp;
+        let ret_addr = match self.read_u32(esp) {
+            Ok(value) => value,
+            Err(_) => {
+                log_skip("ret");
+                return false;
+            }
+        };
+        let arg0_bits = match self.read_u64(esp.wrapping_add(4)) {
+            Ok(value) => value,
+            Err(_) => {
+                log_skip("arg0");
+                return false;
+            }
+        };
+        let arg1_bits = match self.read_u64(esp.wrapping_add(12)) {
+            Ok(value) => value,
+            Err(_) => {
+                log_skip("arg1");
+                return false;
+            }
+        };
+        let arg0 = f64::from_bits(arg0_bits);
+        let arg1 = f64::from_bits(arg1_bits);
+        let result = arg0.powf(arg1);
+        if self.fpu_push(result).is_err() {
+            log_skip("fpu");
+            return false;
+        }
+        self.regs.esp = esp.wrapping_add(4);
+        self.unwind_call_stack(target, ret_addr, 0);
+        self.regs.eip = ret_addr;
+        if trace && !FAST_POW_DOUBLE_LOGGED.swap(true, Ordering::SeqCst) {
+            eprintln!(
+                "[pe_vm] fast_pow_double addr=0x{:08X} arg0={} arg1={} result={}",
+                target, arg0, arg1, result
+            );
+        }
+        true
+    }
+
     fn fast_memcpy_loop(&mut self, target: u32) -> bool {
         let trace = std::env::var("PE_VM_TRACE_FAST_MEMCPY_LOOP").is_ok();
         let log_skip = |reason: &str| {
@@ -4853,6 +5795,7 @@ impl Vm {
         if self.stack_top != 0 {
             self.regs.esp = self.stack_top;
         }
+        self.call_stack.clear();
     }
 
     fn apply_values(&mut self, values: &[Value]) -> Result<(), VmError> {
@@ -4945,6 +5888,11 @@ enum FastPathKind {
     StrnlenCounted,
     IndexedCopyEcx,
     IndexedCopyEsi,
+    ByteToWideLoop,
+    TlsStorageSet,
+    TlsGetCached,
+    SpinXchg,
+    PowDouble,
 }
 
 #[derive(Clone, Copy)]
@@ -5270,6 +6218,68 @@ const FAST_INDEXED_COPY_ESI_MASK: [u8; 24] = [
     0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00,
     0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x00,
 ];
+
+const FAST_BYTE_TO_WIDE_LOOP_BYTES: [u8; 15] = [
+    0x0F, 0xB6, 0x0C, 0x16, 0x66, 0x89, 0x0C, 0x57, 0x83, 0xC2, 0x01, 0x39, 0xD3, 0x75,
+    0x00,
+];
+const FAST_BYTE_TO_WIDE_LOOP_MASK: [u8; 15] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x00,
+];
+const FAST_BYTE_TO_WIDE_LOOP_EAX_DISP_BYTES: [u8; 16] = [
+    0x0F, 0xB6, 0x0C, 0x17, 0x66, 0x89, 0x4C, 0x50, 0x14, 0x83, 0xC2, 0x01, 0x39, 0xD6,
+    0x75, 0x00,
+];
+const FAST_BYTE_TO_WIDE_LOOP_EAX_DISP_MASK: [u8; 16] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0x00,
+];
+const FAST_BYTE_TO_WIDE_LOOP_EAX_DISP: u32 = 0x14;
+
+const FAST_TLS_GET_CACHED_BYTES: [u8; 50] = [
+    0x55, 0x57, 0x56, 0x53, 0x83, 0xEC, 0x2C, 0x83, 0x3D, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x74, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0xA1, 0x00, 0x00, 0x00, 0x00, 0x89, 0x04,
+    0x24, 0xFF, 0x15, 0x00, 0x00, 0x00, 0x00, 0x83, 0xEC, 0x04, 0x85, 0xC0, 0x74, 0x00,
+    0x83, 0xC4, 0x2C, 0x5B, 0x5E, 0x5F, 0x5D, 0xC3,
+];
+const FAST_TLS_GET_CACHED_MASK: [u8; 50] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF,
+    0xFF, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+];
+const FAST_TLS_GET_CACHED_FLAG_OFFSET: u32 = 9;
+const FAST_TLS_GET_CACHED_INDEX_OFFSET: u32 = 22;
+
+const FAST_TLS_STORAGE_SET_BYTES: [u8; 44] = [
+    0x55, 0x57, 0x56, 0x53, 0x83, 0xEC, 0x2C, 0x8B, 0x5C, 0x24, 0x40, 0xFF, 0x15, 0x00,
+    0x00, 0x00, 0x00, 0x89, 0x44, 0x24, 0x14, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x8D, 0x70,
+    0x38, 0x89, 0xC5, 0x89, 0x34, 0x24, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x39, 0x5D,
+    0x28, 0x76, 0x00,
+];
+const FAST_TLS_STORAGE_SET_MASK: [u8; 44] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00,
+    0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF,
+    0xFF, 0xFF, 0x00,
+];
+const FAST_TLS_STORAGE_SET_TLS_CALL_OFFSET: u32 = 21;
+
+const FAST_SPIN_XCHG_BYTES: [u8; 27] = [
+    0x8B, 0x44, 0x24, 0x04, 0x31, 0xC9, 0x89, 0xCA, 0x87, 0x10, 0x85, 0xD2, 0x74, 0x00,
+    0x31, 0xC0, 0xC3, 0xF3, 0x90, 0x8B, 0x10, 0x85, 0xD2, 0x74, 0x00, 0xEB, 0x00,
+];
+const FAST_SPIN_XCHG_MASK: [u8; 27] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0x00,
+];
+
+const FAST_POW_DOUBLE_BYTES: [u8; 21] = [
+    0x53, 0x83, 0xEC, 0x58, 0xDD, 0x44, 0x24, 0x60, 0xDD, 0x44, 0x24, 0x68, 0xD9, 0xC1,
+    0xD9, 0xE5, 0x9B, 0xDF, 0xE0, 0xDD, 0xD8,
+];
+const FAST_POW_DOUBLE_MASK: [u8; 21] = [0xFF; 21];
 
 const FAST_MEMCPY_LOOP_BYTES: [u8; 9] = [0x8A, 0x06, 0x88, 0x07, 0x46, 0x47, 0x49, 0x75, 0x00];
 const FAST_MEMCPY_LOOP_MASK: [u8; 9] = [
@@ -5671,6 +6681,42 @@ fn fast_patterns() -> &'static [FastPattern] {
                     &FAST_INDEXED_COPY_ESI_MASK,
                 ),
                 FastPattern::new(
+                    FastPathKind::ByteToWideLoop,
+                    "byte_to_wide_loop",
+                    &FAST_BYTE_TO_WIDE_LOOP_BYTES,
+                    &FAST_BYTE_TO_WIDE_LOOP_MASK,
+                ),
+                FastPattern::new(
+                    FastPathKind::ByteToWideLoop,
+                    "byte_to_wide_loop_eax_disp",
+                    &FAST_BYTE_TO_WIDE_LOOP_EAX_DISP_BYTES,
+                    &FAST_BYTE_TO_WIDE_LOOP_EAX_DISP_MASK,
+                ),
+                FastPattern::new(
+                    FastPathKind::TlsStorageSet,
+                    "tls_storage_set",
+                    &FAST_TLS_STORAGE_SET_BYTES,
+                    &FAST_TLS_STORAGE_SET_MASK,
+                ),
+                FastPattern::new(
+                    FastPathKind::TlsGetCached,
+                    "tls_get_cached",
+                    &FAST_TLS_GET_CACHED_BYTES,
+                    &FAST_TLS_GET_CACHED_MASK,
+                ),
+                FastPattern::new(
+                    FastPathKind::SpinXchg,
+                    "spin_xchg",
+                    &FAST_SPIN_XCHG_BYTES,
+                    &FAST_SPIN_XCHG_MASK,
+                ),
+                FastPattern::new(
+                    FastPathKind::PowDouble,
+                    "pow_double",
+                    &FAST_POW_DOUBLE_BYTES,
+                    &FAST_POW_DOUBLE_MASK,
+                ),
+                FastPattern::new(
                     FastPathKind::MemcpyLoop,
                     "memcpy_loop",
                     &FAST_MEMCPY_LOOP_BYTES,
@@ -5873,6 +6919,12 @@ fn parse_fast_path_kind(raw: &str) -> Option<FastPathKind> {
         "strnlen_counted" | "strnlencounted" => Some(FastPathKind::StrnlenCounted),
         "indexed_copy_ecx" | "indexedcopyecx" => Some(FastPathKind::IndexedCopyEcx),
         "indexed_copy_esi" | "indexedcopyesi" => Some(FastPathKind::IndexedCopyEsi),
+        "byte_to_wide" | "byte_to_wide_loop" | "widen_loop" | "wide_copy" => {
+            Some(FastPathKind::ByteToWideLoop)
+        }
+        "tls_get" | "tls_get_cached" | "get_tls_cached" | "getptd" => Some(FastPathKind::TlsGetCached),
+        "spin_xchg" | "spin" | "spin_lock" | "spinlock" => Some(FastPathKind::SpinXchg),
+        "pow" | "pow_double" | "pow_f64" => Some(FastPathKind::PowDouble),
         _ => None,
     }
 }
@@ -6196,6 +7248,22 @@ impl FastHotspot {
         }
         self.observe(vm, steps);
         let eip = vm.regs.eip;
+        if !self.active.contains_key(&eip) && looks_like_tls_get_cached(vm, eip) {
+            if vm.fast_tls_get_cached(eip) {
+                self.active
+                    .entry(eip)
+                    .or_insert(FastPathMatch { kind: FastPathKind::TlsGetCached });
+                return true;
+            }
+        }
+        if !self.active.contains_key(&eip) && looks_like_spin_xchg(vm, eip) {
+            if vm.fast_spin_xchg(eip) {
+                self.active
+                    .entry(eip)
+                    .or_insert(FastPathMatch { kind: FastPathKind::SpinXchg });
+                return true;
+            }
+        }
         let Some(entry) = self.active.get(&eip).copied() else {
             return false;
         };
@@ -6246,6 +7314,11 @@ impl FastHotspot {
             FastPathKind::StrnlenCounted => vm.fast_strnlen_counted(eip),
             FastPathKind::IndexedCopyEcx => vm.fast_indexed_copy_ecx(eip),
             FastPathKind::IndexedCopyEsi => vm.fast_indexed_copy_esi(eip),
+            FastPathKind::ByteToWideLoop => vm.fast_byte_to_wide_loop(eip),
+            FastPathKind::TlsStorageSet => vm.fast_tls_storage_set(eip),
+            FastPathKind::TlsGetCached => vm.fast_tls_get_cached(eip),
+            FastPathKind::SpinXchg => vm.fast_spin_xchg(eip),
+            FastPathKind::PowDouble => vm.fast_pow_double(eip),
         }
     }
 
@@ -6264,6 +7337,40 @@ impl FastHotspot {
             self.rejected.clear();
         }
     }
+}
+
+fn looks_like_tls_get_cached(vm: &Vm, eip: u32) -> bool {
+    let Ok(prefix) = vm.read_u32(eip) else {
+        return false;
+    };
+    if prefix != 0x5356_5755 {
+        return false;
+    }
+    let Ok(prolog) = vm.read_u16(eip.wrapping_add(4)) else {
+        return false;
+    };
+    if prolog != 0xEC83 {
+        return false;
+    }
+    let Ok(stack_bytes) = vm.read_u8(eip.wrapping_add(6)) else {
+        return false;
+    };
+    stack_bytes == 0x2C
+}
+
+fn looks_like_spin_xchg(vm: &Vm, eip: u32) -> bool {
+    let Ok(prefix) = vm.read_u32(eip) else {
+        return false;
+    };
+    // mov eax, [esp+4]
+    if prefix != 0x0424_448B {
+        return false;
+    }
+    let Ok(next) = vm.read_u16(eip.wrapping_add(4)) else {
+        return false;
+    };
+    // xor ecx, ecx
+    next == 0xC931
 }
 
 impl HotTracker {
@@ -6444,23 +7551,23 @@ impl BlockCache {
             _ => BlockBackend::Decoded,
         };
         let max_blocks = parse_env_usize("PE_VM_BLOCK_CACHE_MAX")
-            .unwrap_or(4096)
+            .unwrap_or(16_384)
             .max(128);
         let max_insns = parse_env_usize("PE_VM_BLOCK_MAX_INSNS")
-            .unwrap_or(64)
+            .unwrap_or(512)
             .max(4);
         let max_bytes = parse_env_usize("PE_VM_BLOCK_MAX_BYTES")
-            .unwrap_or(256)
+            .unwrap_or(2048)
             .max(16);
         let chain_limit = parse_env_usize("PE_VM_BLOCK_CHAIN_LIMIT")
-            .unwrap_or(50_000)
+            .unwrap_or(200_000)
             .max(1);
         let trace = std::env::var("PE_VM_TRACE_BLOCK").is_ok();
         let prefetch = env_flag_default("PE_VM_BLOCK_PREFETCH", true);
         let prefetch_data = std::env::var("PE_VM_BLOCK_PREFETCH_DATA").is_ok();
         let prescan = env_flag_default("PE_VM_BLOCK_PRESCAN", true);
         let prescan_max_bytes =
-            parse_env_usize("PE_VM_BLOCK_PRESCAN_MAX_BYTES").unwrap_or(32 * 1024 * 1024);
+            parse_env_usize("PE_VM_BLOCK_PRESCAN_MAX_BYTES").unwrap_or(64 * 1024 * 1024);
         let mut cache = Self {
             enabled,
             backend,
@@ -6811,6 +7918,41 @@ fn direct_branch_target(inst: &Instruction) -> Option<u32> {
     }
 }
 
+fn has_scheduled_threads(vm: &Vm) -> bool {
+    !vm.pending_threads.is_empty() || !vm.runnable_threads.is_empty()
+}
+
+fn thread_slice_steps() -> u64 {
+    parse_env_u64("PE_VM_THREAD_SLICE_STEPS").unwrap_or(DEFAULT_THREAD_SLICE_STEPS)
+}
+
+fn alloc_thread_teb(vm: &mut Vm, stack_top: u32, stack_bottom: u32, thread_id: u32) -> u32 {
+    if vm.fs_base == 0 {
+        return 0;
+    }
+    let teb = vm.heap_alloc(THREAD_TEB_SIZE);
+    if teb == 0 {
+        return 0;
+    }
+    let mut offset = 0usize;
+    while offset < THREAD_TEB_SIZE {
+        let src = vm.fs_base.wrapping_add(offset as u32);
+        let dst = teb.wrapping_add(offset as u32);
+        if let Ok(value) = vm.read_u8(src) {
+            let _ = vm.write_u8(dst, value);
+        }
+        offset = offset.saturating_add(1);
+    }
+    let _ = vm.write_u32(teb.wrapping_add(0x04), stack_top);
+    let _ = vm.write_u32(teb.wrapping_add(0x08), stack_bottom);
+    let _ = vm.write_u32(teb.wrapping_add(0x18), teb);
+    let _ = vm.write_u32(teb.wrapping_add(0x20), vm.process_id());
+    let _ = vm.write_u32(teb.wrapping_add(0x24), thread_id);
+    // Clear TLS array pointer so new thread doesn't share the parent's TLS slots.
+    let _ = vm.write_u32(teb.wrapping_add(0x2C), 0);
+    teb
+}
+
 fn prefetch_bytes(vm: &Vm, addr: u32, len: usize) {
     if len == 0 || !vm.contains_addr(addr) {
         return;
@@ -6948,7 +8090,7 @@ fn execute_block(
         }
         *steps = steps.wrapping_add(1);
         executed += 1;
-        if !vm.pending_threads.is_empty() {
+        if has_scheduled_threads(vm) && !vm.scheduler_active {
             *thread_tick = thread_tick.wrapping_add(1);
             if *thread_tick >= 10_000 {
                 *thread_tick = 0;
@@ -6995,79 +8137,114 @@ pub(crate) fn block_cache_on_module_load(vm: &Vm) {
 }
 
 fn trace_eip_if_needed(vm: &Vm) {
-    if let Some(trace_eip) = trace_eip_target() {
-        if vm.regs.eip == trace_eip {
-            let already_hit = TRACE_EIP_ONCE_HIT.swap(true, Ordering::SeqCst);
-            if !trace_eip_once_enabled() || !already_hit {
-                eprintln!(
-                    "[pe_vm] trace_eip hit eip=0x{:08X} eax=0x{:08X} ecx=0x{:08X} edx=0x{:08X} ebx=0x{:08X} esp=0x{:08X} ebp=0x{:08X} esi=0x{:08X} edi=0x{:08X} cf={} pf={} zf={} sf={} of={} df={}",
-                    vm.regs.eip,
-                    vm.regs.eax,
-                    vm.regs.ecx,
-                    vm.regs.edx,
-                    vm.regs.ebx,
-                    vm.regs.esp,
-                    vm.regs.ebp,
-                    vm.regs.esi,
-                    vm.regs.edi,
-                    vm.flags.cf,
-                    vm.flags.pf,
-                    vm.flags.zf,
-                    vm.flags.sf,
-                    vm.flags.of,
-                    vm.flags.df
-                );
-                if std::env::var("PE_VM_TRACE_EIP_STACK").is_ok() {
-                    let mut ebp_line = format!("[pe_vm] trace_eip ebp@0x{:08X}", vm.regs.ebp);
-                    for idx in 0..8 {
-                        let addr = vm.regs.ebp.wrapping_add((idx * 4) as u32);
-                        let value = vm.read_u32(addr).unwrap_or(0);
-                        ebp_line.push_str(&format!(" +0x{:02X}=0x{value:08X}", idx * 4));
-                    }
-                    eprintln!("{ebp_line}");
-                    let mut esp_line = format!("[pe_vm] trace_eip esp@0x{:08X}", vm.regs.esp);
-                    for idx in 0..8 {
-                        let addr = vm.regs.esp.wrapping_add((idx * 4) as u32);
-                        let value = vm.read_u32(addr).unwrap_or(0);
-                        esp_line.push_str(&format!(" +0x{:02X}=0x{value:08X}", idx * 4));
-                    }
-                    eprintln!("{esp_line}");
+    let Some(trace_eips) = trace_eip_targets() else {
+        return;
+    };
+    if !trace_eips.contains(&vm.regs.eip) {
+        return;
+    }
+    let already_hit = TRACE_EIP_ONCE_HIT.swap(true, Ordering::SeqCst);
+    if !trace_eip_once_enabled() || !already_hit {
+        eprintln!(
+            "[pe_vm] trace_eip hit eip=0x{:08X} tid=0x{:08X} eax=0x{:08X} ecx=0x{:08X} edx=0x{:08X} ebx=0x{:08X} esp=0x{:08X} ebp=0x{:08X} esi=0x{:08X} edi=0x{:08X} cf={} pf={} zf={} sf={} of={} df={}",
+            vm.regs.eip,
+            vm.thread_id(),
+            vm.regs.eax,
+            vm.regs.ecx,
+            vm.regs.edx,
+            vm.regs.ebx,
+            vm.regs.esp,
+            vm.regs.ebp,
+            vm.regs.esi,
+            vm.regs.edi,
+            vm.flags.cf,
+            vm.flags.pf,
+            vm.flags.zf,
+            vm.flags.sf,
+            vm.flags.of,
+            vm.flags.df
+        );
+        if std::env::var("PE_VM_TRACE_EIP_STACK").is_ok() {
+            let mut ebp_line = format!("[pe_vm] trace_eip ebp@0x{:08X}", vm.regs.ebp);
+            for idx in 0..8 {
+                let addr = vm.regs.ebp.wrapping_add((idx * 4) as u32);
+                let value = vm.read_u32(addr).unwrap_or(0);
+                ebp_line.push_str(&format!(" +0x{:02X}=0x{value:08X}", idx * 4));
+            }
+            eprintln!("{ebp_line}");
+            let mut esp_line = format!("[pe_vm] trace_eip esp@0x{:08X}", vm.regs.esp);
+            for idx in 0..8 {
+                let addr = vm.regs.esp.wrapping_add((idx * 4) as u32);
+                let value = vm.read_u32(addr).unwrap_or(0);
+                esp_line.push_str(&format!(" +0x{:02X}=0x{value:08X}", idx * 4));
+            }
+            eprintln!("{esp_line}");
+        }
+        if std::env::var("PE_VM_TRACE_EIP_ZSTREAM").is_ok() {
+            let stream_ptr = vm.read_u32(vm.regs.esp.wrapping_add(4)).unwrap_or(0);
+            if stream_ptr != 0 {
+                let mut line = format!("[pe_vm] trace_eip z_stream@0x{stream_ptr:08X}");
+                for idx in 0..14 {
+                    let addr = stream_ptr.wrapping_add((idx * 4) as u32);
+                    let value = vm.read_u32(addr).unwrap_or(0);
+                    line.push_str(&format!(" +0x{:02X}=0x{value:08X}", idx * 4));
                 }
-                if std::env::var("PE_VM_TRACE_EIP_ZSTREAM").is_ok() {
-                    let stream_ptr = vm.read_u32(vm.regs.esp.wrapping_add(4)).unwrap_or(0);
-                    if stream_ptr != 0 {
-                        let mut line = format!("[pe_vm] trace_eip z_stream@0x{stream_ptr:08X}");
-                        for idx in 0..14 {
-                            let addr = stream_ptr.wrapping_add((idx * 4) as u32);
-                            let value = vm.read_u32(addr).unwrap_or(0);
-                            line.push_str(&format!(" +0x{:02X}=0x{value:08X}", idx * 4));
-                        }
-                        eprintln!("{line}");
-                    }
-                }
-                if std::env::var("PE_VM_TRACE_EIP_BYTES").is_ok() {
-                    let len = parse_env_usize("PE_VM_TRACE_EIP_BYTES_LEN")
-                        .unwrap_or(16)
-                        .min(256);
-                    let mut line = String::from("[pe_vm] trace_eip inst=");
-                    for idx in 0..len {
-                        if idx > 0 {
-                            line.push(' ');
-                        }
-                        let addr = vm.regs.eip.wrapping_add(idx as u32);
-                        let byte = if addr >= vm.base {
-                            let offset = (addr - vm.base) as usize;
-                            vm.memory.get(offset).copied().unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        line.push_str(&format!("{byte:02X}"));
-                    }
-                    eprintln!("{line}");
-                }
+                eprintln!("{line}");
             }
         }
+        if std::env::var("PE_VM_TRACE_EIP_BYTES").is_ok() {
+            let len = parse_env_usize("PE_VM_TRACE_EIP_BYTES_LEN")
+                .unwrap_or(16)
+                .min(256);
+            let mut line = String::from("[pe_vm] trace_eip inst=");
+            for idx in 0..len {
+                if idx > 0 {
+                    line.push(' ');
+                }
+                let addr = vm.regs.eip.wrapping_add(idx as u32);
+                let byte = if addr >= vm.base {
+                    let offset = (addr - vm.base) as usize;
+                    vm.memory.get(offset).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                line.push_str(&format!("{byte:02X}"));
+            }
+            eprintln!("{line}");
+        }
     }
+}
+
+fn trace_stack_overflow(vm: &Vm, last_eip: u32) {
+    if std::env::var("PE_VM_TRACE_STACK_OVERFLOW").is_err() {
+        return;
+    }
+    let trace_all = std::env::var("PE_VM_TRACE_STACK_OVERFLOW_ALL").is_ok();
+    if !trace_all && STACK_OVERFLOW_LOGGED.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(frame) = vm.call_stack.last() else {
+        return;
+    };
+    let limit = frame.esp_before.wrapping_sub(4);
+    let esp = vm.regs.esp;
+    if esp <= limit {
+        return;
+    }
+    if !trace_all && STACK_OVERFLOW_LOGGED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let stack0 = vm.read_u32(esp).unwrap_or(0);
+    let stack4 = vm.read_u32(esp.wrapping_add(4)).unwrap_or(0);
+    let stack8 = vm.read_u32(esp.wrapping_add(8)).unwrap_or(0);
+    let stackc = vm.read_u32(esp.wrapping_add(12)).unwrap_or(0);
+    eprintln!(
+        "[pe_vm] stack_overflow esp=0x{esp:08X} limit=0x{limit:08X} last_eip=0x{last_eip:08X} eip=0x{:08X} call_site=0x{:08X} target=0x{:08X} ret=0x{:08X} [esp]=0x{stack0:08X} [esp+4]=0x{stack4:08X} [esp+8]=0x{stack8:08X} [esp+0xC]=0x{stackc:08X}",
+        vm.regs.eip,
+        frame.call_site,
+        frame.target,
+        frame.return_eip
+    );
 }
 
 fn check_execution_limit(
@@ -7160,7 +8337,7 @@ fn fast_hotspot_prescan_enabled() -> bool {
 }
 
 fn fast_hotspot_prescan_max_bytes() -> usize {
-    parse_env_usize("PE_VM_FAST_HOTSPOT_PRESCAN_MAX_BYTES").unwrap_or(32 * 1024 * 1024)
+    parse_env_usize("PE_VM_FAST_HOTSPOT_PRESCAN_MAX_BYTES").unwrap_or(8 * 1024 * 1024)
 }
 
 fn matches_pattern_at(vm: &Vm, eip: u32, bytes: &[u8], mask: &[u8]) -> bool {
@@ -7372,12 +8549,28 @@ fn parse_env_usize(name: &str) -> Option<usize> {
         .and_then(|value| value.trim().parse::<usize>().ok())
 }
 
-fn trace_eip_target() -> Option<u32> {
-    static TRACE_EIP: OnceLock<Option<u32>> = OnceLock::new();
-    *TRACE_EIP.get_or_init(|| {
-        let raw = std::env::var("PE_VM_TRACE_EIP").ok()?;
-        parse_trace_eip(&raw)
-    })
+fn trace_eip_targets() -> Option<Vec<u32>> {
+    static TRACE_EIP: OnceLock<Option<Vec<u32>>> = OnceLock::new();
+    TRACE_EIP
+        .get_or_init(|| {
+            let raw = std::env::var("PE_VM_TRACE_EIP").ok()?;
+            let mut list = Vec::new();
+            for token in raw.split(|ch: char| ch == ',' || ch.is_whitespace()) {
+                let token = token.trim();
+                if token.is_empty() {
+                    continue;
+                }
+                if let Some(value) = parse_trace_eip(token) {
+                    list.push(value);
+                }
+            }
+            if list.is_empty() {
+                None
+            } else {
+                Some(list)
+            }
+        })
+        .clone()
 }
 
 fn trace_eip_once_enabled() -> bool {
@@ -7407,7 +8600,7 @@ mod tests {
         SectionHeader,
     };
     use crate::vm::state::LoadedModule;
-    use crate::vm::{Architecture, Vm, VmConfig};
+    use crate::vm::{Architecture, CallFrame, Vm, VmConfig};
     use std::sync::Arc;
 
     const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
@@ -7499,6 +8692,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn unwind_call_stack_pops_frame() {
+        let mut vm = Vm::new(VmConfig::new().architecture(Architecture::X86)).expect("vm");
+        vm.call_stack.push(CallFrame {
+            return_eip: 0x2000,
+            esp_before: 0x1000,
+            call_site: 0x1500,
+            target: 0x3000,
+        });
+        vm.regs.esp = 0x1010;
+        vm.unwind_call_stack(0x1800, 0x2000, 0x10);
+        assert!(vm.call_stack.is_empty());
+    }
+
     fn build_test_vm(code: &[u8]) -> Vm {
         let mut vm = Vm::new(VmConfig::new().architecture(Architecture::X86)).expect("vm");
         let base = 0x1000u32;
@@ -7520,6 +8727,143 @@ mod tests {
         });
         vm.main_module = Some(base);
         vm
+    }
+
+    #[test]
+    fn fast_byte_to_wide_loop_copies_bytes() {
+        let mut code = FAST_BYTE_TO_WIDE_LOOP_BYTES;
+        code[FAST_BYTE_TO_WIDE_LOOP_BYTES.len() - 1] = 0xF1;
+        let mut vm = build_test_vm(&code);
+        let src = vm.base + 0x100;
+        let dest = vm.base + 0x200;
+        let bytes = [0x41u8, 0x42, 0x43];
+        let src_offset = (src - vm.base) as usize;
+        vm.memory[src_offset..src_offset + bytes.len()].copy_from_slice(&bytes);
+        vm.regs.esi = src;
+        vm.regs.edi = dest;
+        vm.regs.edx = 0;
+        vm.regs.ebx = bytes.len() as u32;
+        vm.regs.ecx = 0xDEADBEEF;
+        let hit = vm.fast_byte_to_wide_loop(vm.base);
+        assert!(hit);
+        let dest_offset = (dest - vm.base) as usize;
+        assert_eq!(
+            &vm.memory[dest_offset..dest_offset + 6],
+            &[0x41, 0x00, 0x42, 0x00, 0x43, 0x00]
+        );
+        assert_eq!(vm.regs.edx, bytes.len() as u32);
+        assert_eq!(vm.regs.ecx, 0x43);
+        assert_eq!(
+            vm.regs.eip,
+            vm.base + FAST_BYTE_TO_WIDE_LOOP_BYTES.len() as u32
+        );
+    }
+
+    #[test]
+    fn fast_byte_to_wide_loop_copies_bytes_with_disp() {
+        let mut code = FAST_BYTE_TO_WIDE_LOOP_EAX_DISP_BYTES;
+        code[FAST_BYTE_TO_WIDE_LOOP_EAX_DISP_BYTES.len() - 1] = 0xF0;
+        let mut vm = build_test_vm(&code);
+        let src = vm.base + 0x100;
+        let dest = vm.base + 0x200;
+        let bytes = [0x61u8, 0x62, 0x63];
+        let src_offset = (src - vm.base) as usize;
+        vm.memory[src_offset..src_offset + bytes.len()].copy_from_slice(&bytes);
+        vm.regs.edi = src;
+        vm.regs.eax = dest;
+        vm.regs.edx = 0;
+        vm.regs.esi = bytes.len() as u32;
+        vm.regs.ecx = 0xDEADBEEF;
+        let hit = vm.fast_byte_to_wide_loop(vm.base);
+        assert!(hit);
+        let dest_offset = (dest + FAST_BYTE_TO_WIDE_LOOP_EAX_DISP - vm.base) as usize;
+        assert_eq!(
+            &vm.memory[dest_offset..dest_offset + 6],
+            &[0x61, 0x00, 0x62, 0x00, 0x63, 0x00]
+        );
+        assert_eq!(vm.regs.edx, bytes.len() as u32);
+        assert_eq!(vm.regs.ecx, 0x63);
+        assert_eq!(
+            vm.regs.eip,
+            vm.base + FAST_BYTE_TO_WIDE_LOOP_EAX_DISP_BYTES.len() as u32
+        );
+    }
+
+    #[test]
+    fn fast_tls_get_cached_returns_value() {
+        let base = 0x1000u32;
+        let flag_addr = base + 0x180;
+        let index_addr = base + 0x184;
+        let mut code = FAST_TLS_GET_CACHED_BYTES;
+        code[FAST_TLS_GET_CACHED_FLAG_OFFSET as usize..FAST_TLS_GET_CACHED_FLAG_OFFSET as usize + 4]
+            .copy_from_slice(&flag_addr.to_le_bytes());
+        code[FAST_TLS_GET_CACHED_INDEX_OFFSET as usize..FAST_TLS_GET_CACHED_INDEX_OFFSET as usize + 4]
+            .copy_from_slice(&index_addr.to_le_bytes());
+        let mut vm = build_test_vm(&code);
+        vm.regs.eip = vm.base;
+        vm.write_u32(flag_addr, 1).expect("flag");
+        let index = vm.tls_alloc();
+        vm.tls_set(index, 0xDEADBEEF);
+        vm.write_u32(index_addr, index).expect("index");
+        let ret_addr = base + 0x150;
+        let start_esp = vm.regs.esp;
+        vm.write_u32(start_esp, ret_addr).expect("ret");
+
+        let hit = vm.fast_tls_get_cached(vm.base);
+        assert!(hit);
+        assert_eq!(vm.regs.eip, ret_addr);
+        assert_eq!(vm.regs.esp, start_esp.wrapping_add(4));
+        assert_eq!(vm.regs.eax, 0xDEADBEEF);
+        assert!(!vm.zf());
+        assert!(!vm.cf());
+    }
+
+    #[test]
+    fn fast_spin_xchg_acquires_when_free() {
+        let mut vm = build_test_vm(&FAST_SPIN_XCHG_BYTES);
+        vm.regs.eip = vm.base;
+        let lock_ptr = vm.base + 0x180;
+        vm.write_u32(lock_ptr, 0x1).expect("lock");
+        let ret_addr = vm.base + 0x140;
+        vm.regs.esp = vm.regs.esp.wrapping_sub(8);
+        let start_esp = vm.regs.esp;
+        vm.write_u32(start_esp, ret_addr).expect("ret");
+        vm.write_u32(start_esp.wrapping_add(4), lock_ptr)
+            .expect("arg");
+
+        let hit = vm.fast_spin_xchg(vm.base);
+        assert!(hit);
+        assert_eq!(vm.read_u32(lock_ptr).expect("lock"), 0);
+        assert_eq!(vm.regs.edx, 0x1);
+        assert_eq!(vm.regs.eax, 0);
+        assert_eq!(vm.regs.eip, ret_addr);
+        assert_eq!(vm.regs.esp, start_esp.wrapping_add(4));
+        assert!(vm.zf());
+        assert!(!vm.cf());
+    }
+
+    #[test]
+    fn fast_pow_double_returns_result() {
+        let mut vm = build_test_vm(&FAST_POW_DOUBLE_BYTES);
+        vm.regs.eip = vm.base;
+        vm.regs.esp = vm.regs.esp.wrapping_sub(0x20);
+        let start_esp = vm.regs.esp;
+        let ret_addr = vm.base + 0x120;
+        let arg0 = 0.5f64;
+        let arg1 = 1.4f64;
+        vm.write_u32(start_esp, ret_addr).expect("ret");
+        vm.write_u64(start_esp.wrapping_add(4), arg0.to_bits())
+            .expect("arg0");
+        vm.write_u64(start_esp.wrapping_add(12), arg1.to_bits())
+            .expect("arg1");
+
+        let hit = vm.fast_pow_double(vm.base);
+        assert!(hit);
+        assert_eq!(vm.regs.eip, ret_addr);
+        assert_eq!(vm.regs.esp, start_esp.wrapping_add(4));
+        let result = vm.fpu_st(0).expect("st0");
+        let expected = arg0.powf(arg1);
+        assert!((result - expected).abs() < 1e-10);
     }
 
     fn ensure_cache_for(vm: &Vm) {

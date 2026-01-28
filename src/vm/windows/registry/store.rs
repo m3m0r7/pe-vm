@@ -114,6 +114,17 @@ impl Registry {
         Ok(self.subkeys_key(&key))
     }
 
+    // Enumerate immediate values under a key.
+    pub fn values(&self, key: &str) -> Result<Vec<(String, RegistryValue)>, RegistryError> {
+        let key = RegistryKey::parse(key)?;
+        if key.value_name.is_some() {
+            return Err(RegistryError::InvalidKey(
+                "RegEnumValue expects a key path, not a value".to_string(),
+            ));
+        }
+        Ok(self.values_key(&key))
+    }
+
     // Return stats for RegQueryInfoKeyA/W.
     pub fn stats(&self, key: &str, wide: bool) -> Result<RegistryStats, RegistryError> {
         let key = RegistryKey::parse(key)?;
@@ -178,6 +189,19 @@ impl Registry {
         let mut names = node.children.keys().cloned().collect::<Vec<_>>();
         names.sort();
         names
+    }
+
+    fn values_key(&self, key: &RegistryKey) -> Vec<(String, RegistryValue)> {
+        let Some(node) = self.get_key_node(key.hive, &key.path) else {
+            return Vec::new();
+        };
+        let mut values = node
+            .values
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect::<Vec<_>>();
+        values.sort_by(|a, b| a.0.cmp(&b.0));
+        values
     }
 
     fn stats_key(&self, key: &RegistryKey, wide: bool) -> Result<RegistryStats, RegistryError> {

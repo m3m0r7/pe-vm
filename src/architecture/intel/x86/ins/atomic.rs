@@ -22,10 +22,15 @@ pub(crate) fn xchg_rm32_r32(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Res
     Ok(())
 }
 
-pub(crate) fn xchg_eax_reg(vm: &mut Vm, cursor: u32, _prefixes: Prefixes) -> Result<(), VmError> {
+pub(crate) fn xchg_eax_reg(vm: &mut Vm, cursor: u32, prefixes: Prefixes) -> Result<(), VmError> {
     let opcode = vm.read_u8(cursor)?;
     let reg = opcode - 0x90;
     if reg == 0 {
+        if prefixes.rep {
+            // Treat PAUSE (rep nop) as a cooperative yield point so other VM threads can run.
+            vm.pump_timers();
+            let _ = vm.run_pending_threads();
+        }
         vm.set_eip(cursor + 1);
         return Ok(());
     }

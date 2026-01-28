@@ -100,6 +100,12 @@ pub fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         DLL_NAME,
+        "GlobalSize",
+        crate::vm::stdcall_args(1),
+        global_size,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
         "LocalFree",
         crate::vm::stdcall_args(1),
         local_free,
@@ -112,9 +118,21 @@ pub fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         DLL_NAME,
+        "VirtualAllocEx",
+        crate::vm::stdcall_args(5),
+        virtual_alloc_ex,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
         "VirtualFree",
         crate::vm::stdcall_args(3),
         virtual_free,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "VirtualFreeEx",
+        crate::vm::stdcall_args(4),
+        virtual_free_ex,
     );
     vm.register_import_stdcall(
         DLL_NAME,
@@ -236,6 +254,14 @@ fn global_handle(vm: &mut Vm, stack_ptr: u32) -> u32 {
     p_mem
 }
 
+fn global_size(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (p_mem,) = vm_args!(vm, stack_ptr; u32);
+    if p_mem == 0 {
+        return 0;
+    }
+    vm.heap_size(p_mem).unwrap_or(0) as u32
+}
+
 fn local_free(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     let (mem,) = vm_args!(_vm, _stack_ptr; u32);
     if mem == 0 {
@@ -253,12 +279,30 @@ fn virtual_alloc(vm: &mut Vm, stack_ptr: u32) -> u32 {
     vm.heap_alloc(size)
 }
 
+fn virtual_alloc_ex(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_process, _addr, size, _alloc_type, _protect) =
+        vm_args!(vm, stack_ptr; u32, u32, usize, u32, u32);
+    vm.heap_alloc(size)
+}
+
 fn virtual_free(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     let (addr, _size, _free_type) = vm_args!(_vm, _stack_ptr; u32, usize, u32);
     if addr == 0 {
         return 1;
     }
     if _vm.heap_free(addr) {
+        1
+    } else {
+        0
+    }
+}
+
+fn virtual_free_ex(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_process, addr, _size, _free_type) = vm_args!(vm, stack_ptr; u32, u32, usize, u32);
+    if addr == 0 {
+        return 1;
+    }
+    if vm.heap_free(addr) {
         1
     } else {
         0

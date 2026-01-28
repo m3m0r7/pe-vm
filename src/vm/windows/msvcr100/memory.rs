@@ -12,6 +12,27 @@ struct AlignedAlloc {
     size: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct CrtLockState {
+    owner: u32,
+    count: u32,
+}
+
+fn crt_locks() -> &'static Mutex<HashMap<usize, HashMap<u32, CrtLockState>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<usize, HashMap<u32, CrtLockState>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn with_crt_locks<F, R>(vm: &Vm, f: F) -> R
+where
+    F: FnOnce(&mut HashMap<u32, CrtLockState>) -> R,
+{
+    let key = vm as *const Vm as usize;
+    let mut guard = crt_locks().lock().expect("crt locks");
+    let entry = guard.entry(key).or_insert_with(HashMap::new);
+    f(entry)
+}
+
 fn aligned_allocs() -> &'static Mutex<HashMap<u32, AlignedAlloc>> {
     static STORE: OnceLock<Mutex<HashMap<u32, AlignedAlloc>>> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -108,10 +129,12 @@ fn aligned_realloc_internal(
 // Memory allocation
 fn malloc_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (size,) = vm_args!(vm, stack_ptr; u32);
-    if size == 0 {
-        return 0;
+    let size = if size == 0 { 1 } else { size };
+    let ptr = vm.heap_alloc(size as usize);
+    if ptr == 0 && std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] malloc failed size={size}");
     }
-    vm.heap_alloc(size as usize)
+    ptr
 }
 
 fn calloc_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -123,7 +146,11 @@ fn calloc_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
     if total == 0 {
         return 0;
     }
-    vm.heap_alloc(total)
+    let ptr = vm.heap_alloc(total);
+    if ptr == 0 && std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] calloc failed count={count} size={size} total={total}");
+    }
+    ptr
 }
 
 fn calloc_crt_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -138,7 +165,11 @@ fn realloc_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
         }
         return 0;
     }
-    vm.heap_realloc(ptr, size as usize)
+    let new_ptr = vm.heap_realloc(ptr, size as usize);
+    if new_ptr == 0 && std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] realloc failed ptr=0x{ptr:08X} size={size}");
+    }
+    new_ptr
 }
 
 fn free_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -364,12 +395,50 @@ fn heap_free(vm: &mut Vm, stack_ptr: u32) -> u32 {
     0
 }
 
-fn locked_malloc(vm: &mut Vm, stack_ptr: u32) -> u32 {
-    malloc_impl(vm, stack_ptr)
+fn crt_lock(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (lock_id,) = vm_args!(vm, stack_ptr; u32);
+    let tid = vm.thread_id();
+    loop {
+        let acquired = with_crt_locks(vm, |locks| {
+            let state = locks.entry(lock_id).or_default();
+            if state.owner == 0 || state.owner == tid {
+                state.owner = tid;
+                state.count = state.count.saturating_add(1);
+                true
+            } else {
+                false
+            }
+        });
+        if acquired {
+            return 0;
+        }
+        if vm.scheduler_active {
+            let _ = vm.run_pending_threads_allow_nested();
+        } else {
+            let _ = vm.run_pending_threads();
+        }
+        vm.pump_timers();
+        std::thread::yield_now();
+    }
 }
 
-fn locked_free(vm: &mut Vm, stack_ptr: u32) -> u32 {
-    free_impl(vm, stack_ptr)
+fn crt_unlock(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (lock_id,) = vm_args!(vm, stack_ptr; u32);
+    let tid = vm.thread_id();
+    with_crt_locks(vm, |locks| {
+        if let Some(state) = locks.get_mut(&lock_id) {
+            if state.owner == tid {
+                if state.count > 1 {
+                    state.count -= 1;
+                } else {
+                    state.owner = 0;
+                    state.count = 0;
+                    locks.remove(&lock_id);
+                }
+            }
+        }
+    });
+    0
 }
 
 define_stub_fn!(DLL, purecall, 0);
@@ -384,9 +453,17 @@ fn initterm(vm: &mut Vm, stack_ptr: u32) -> u32 {
     if begin == 0 || end == 0 || begin >= end {
         return 0;
     }
+    if std::env::var("PE_VM_TRACE_IMPORTS").is_ok() || std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] _initterm begin=0x{begin:08X} end=0x{end:08X}");
+    }
     let mut ptr = begin;
     while ptr < end {
         let func = vm.read_u32(ptr).unwrap_or(0);
+        if (std::env::var("PE_VM_TRACE_IMPORTS").is_ok() || std::env::var("PE_VM_TRACE").is_ok())
+            && func != 0
+        {
+            eprintln!("[pe_vm] _initterm func=0x{func:08X}");
+        }
         if func != 0 {
             let _ = vm.execute_at_with_stack(func, &[]);
         }
@@ -400,9 +477,17 @@ fn initterm_e(vm: &mut Vm, stack_ptr: u32) -> u32 {
     if begin == 0 || end == 0 || begin >= end {
         return 0;
     }
+    if std::env::var("PE_VM_TRACE_IMPORTS").is_ok() || std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] _initterm_e begin=0x{begin:08X} end=0x{end:08X}");
+    }
     let mut ptr = begin;
     while ptr < end {
         let func = vm.read_u32(ptr).unwrap_or(0);
+        if (std::env::var("PE_VM_TRACE_IMPORTS").is_ok() || std::env::var("PE_VM_TRACE").is_ok())
+            && func != 0
+        {
+            eprintln!("[pe_vm] _initterm_e func=0x{func:08X}");
+        }
         if func != 0 {
             match vm.execute_at_with_stack(func, &[]) {
                 Ok(rc) if rc != 0 => return rc,
@@ -493,8 +578,8 @@ pub fn register(vm: &mut Vm) {
     vm.register_import(DLL, "_heap_realloc", heap_realloc);
     vm.register_import(DLL, "_heap_free", heap_free);
     vm.register_import(DLL, "_callnewh", set_new_handler);
-    vm.register_import(DLL, "_lock", locked_malloc);
-    vm.register_import(DLL, "_unlock", locked_free);
+    vm.register_import(DLL, "_lock", crt_lock);
+    vm.register_import(DLL, "_unlock", crt_unlock);
 
     // Pure virtual call
     vm.register_import(DLL, "_purecall", purecall);

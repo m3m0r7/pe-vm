@@ -6,7 +6,7 @@ use crate::vm::windows::user32::DLL_NAME;
 use crate::vm::{Value, Vm};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Default)]
 struct WindowState {
@@ -14,7 +14,6 @@ struct WindowState {
 }
 
 const WM_QUIT: u32 = 0x0012;
-const WM_TIMER: u32 = 0x0113;
 
 fn window_states() -> &'static Mutex<HashMap<u32, WindowState>> {
     static STATES: OnceLock<Mutex<HashMap<u32, WindowState>>> = OnceLock::new();
@@ -101,9 +100,27 @@ pub fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         DLL_NAME,
+        "CharLowerA",
+        crate::vm::stdcall_args(1),
+        char_lower_a,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "CharToOemA",
+        crate::vm::stdcall_args(2),
+        char_to_oem_a,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
         "PostThreadMessageA",
         crate::vm::stdcall_args(4),
         post_thread_message_a,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "PostThreadMessageW",
+        crate::vm::stdcall_args(4),
+        post_thread_message_w,
     );
     vm.register_import_stdcall(
         DLL_NAME,
@@ -113,15 +130,45 @@ pub fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         DLL_NAME,
+        "GetMessageW",
+        crate::vm::stdcall_args(4),
+        get_message_w,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
         "TranslateMessage",
         crate::vm::stdcall_args(1),
         translate_message,
     );
     vm.register_import_stdcall(
         DLL_NAME,
+        "TranslateAcceleratorW",
+        crate::vm::stdcall_args(3),
+        translate_accelerator_w,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
         "DispatchMessageA",
         crate::vm::stdcall_args(1),
         dispatch_message_a,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "DispatchMessageW",
+        crate::vm::stdcall_args(1),
+        dispatch_message_w,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "PostQuitMessage",
+        crate::vm::stdcall_args(1),
+        post_quit_message,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "WaitMessage",
+        crate::vm::stdcall_args(0),
+        wait_message,
     );
     vm.register_import_stdcall(DLL_NAME, "SetTimer", crate::vm::stdcall_args(4), set_timer);
     vm.register_import_stdcall(
@@ -178,10 +225,52 @@ fn char_upper_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     value
 }
 
-fn post_thread_message_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    let (_thread_id, msg, wparam, lparam) = vm_args!(_vm, _stack_ptr; u32, u32, u32, u32);
-    queue_thread_message(_vm, 0, msg, wparam, lparam);
+fn char_lower_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (value,) = vm_args!(vm, stack_ptr; u32);
+    if value <= 0xFFFF {
+        let mut ch = (value & 0xFF) as u8;
+        if ch.is_ascii_uppercase() {
+            ch = ch.to_ascii_lowercase();
+        }
+        return ch as u32;
+    }
+    let byte = vm.read_u8(value).unwrap_or(0);
+    let lower = if byte.is_ascii_uppercase() {
+        byte.to_ascii_lowercase()
+    } else {
+        byte
+    };
+    let _ = vm.write_u8(value, lower);
+    value
+}
+
+fn char_to_oem_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (src_ptr, dst_ptr) = vm_args!(vm, stack_ptr; u32, u32);
+    if src_ptr == 0 || dst_ptr == 0 {
+        return 0;
+    }
+    let mut bytes = Vec::new();
+    let mut cursor = src_ptr;
+    for _ in 0..0x10000 {
+        let value = vm.read_u8(cursor).unwrap_or(0);
+        bytes.push(value);
+        cursor = cursor.wrapping_add(1);
+        if value == 0 {
+            break;
+        }
+    }
+    let _ = vm.write_bytes(dst_ptr, &bytes);
     1
+}
+
+fn post_thread_message_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (thread_id, msg, wparam, lparam) = vm_args!(_vm, _stack_ptr; u32, u32, u32, u32);
+    queue_thread_message(_vm, thread_id, 0, msg, wparam, lparam);
+    1
+}
+
+fn post_thread_message_w(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    post_thread_message_a(_vm, _stack_ptr)
 }
 
 fn get_message_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -189,25 +278,76 @@ fn get_message_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     if msg_ptr == 0 {
         return 0;
     }
-    if let Some(mut message) = vm.pop_thread_message(hwnd, min_msg, max_msg) {
+    let tid = vm.thread_id();
+    vm.pump_timers();
+    if let Some(mut message) = vm.pop_thread_message(vm.thread_id(), hwnd, min_msg, max_msg) {
         if message.time == 0 {
             message.time = message_time_millis();
         }
         write_message(vm, msg_ptr, message);
+        crate::vm::windows::user32::extra::dispatch_getmessage_hooks(vm, msg_ptr, 1);
         if message.msg == WM_QUIT {
             return 0;
         }
         return 1;
     }
-    if msg_ptr != 0 {
+    if vm.scheduler_active {
         let _ = vm.write_bytes(msg_ptr, &[0u8; 28]);
+        std::thread::sleep(Duration::from_millis(1));
+        return 1;
     }
-    std::thread::sleep(Duration::from_millis(10));
-    1
+    vm.set_thread_waiting(tid, true);
+    let result = loop {
+        let _ = vm.run_pending_threads_allow_nested();
+        vm.pump_timers();
+        if let Some(mut message) = vm.pop_thread_message(vm.thread_id(), hwnd, min_msg, max_msg) {
+            if message.time == 0 {
+                message.time = message_time_millis();
+            }
+            write_message(vm, msg_ptr, message);
+            crate::vm::windows::user32::extra::dispatch_getmessage_hooks(vm, msg_ptr, 1);
+            if message.msg == WM_QUIT {
+                break 0;
+            }
+            break 1;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    vm.set_thread_waiting(tid, false);
+    result
+}
+
+fn get_message_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    get_message_a(vm, stack_ptr)
+}
+
+fn wait_message(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    if vm.has_thread_messages(vm.thread_id()) {
+        return 1;
+    }
+    let tid = vm.thread_id();
+    vm.set_thread_waiting(tid, true);
+    let result = loop {
+        vm.pump_timers();
+        if vm.has_thread_messages(vm.thread_id()) {
+            break 1;
+        }
+        let _ = vm.run_pending_threads_allow_nested();
+        if vm.has_thread_messages(vm.thread_id()) {
+            break 1;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    vm.set_thread_waiting(tid, false);
+    result
 }
 
 fn translate_message(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     1
+}
+
+fn translate_accelerator_w(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0
 }
 
 fn dispatch_message_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
@@ -219,6 +359,13 @@ fn dispatch_message_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     let msg = _vm.read_u32(msg_ptr + 4).unwrap_or(0);
     let wparam = _vm.read_u32(msg_ptr + 8).unwrap_or(0);
     let lparam = _vm.read_u32(msg_ptr + 12).unwrap_or(0);
+    let trace_msg = std::env::var("PE_VM_TRACE_MSG").is_ok();
+    if trace_msg {
+        eprintln!(
+            "[pe_vm] DispatchMessageA tid=0x{tid:08X} hwnd=0x{hwnd:08X} msg=0x{msg:04X} wparam=0x{wparam:08X} lparam=0x{lparam:08X}",
+            tid = _vm.thread_id(),
+        );
+    }
     if let Some(result) =
         crate::vm::windows::user32::window::dispatch_control_message(
             _vm, hwnd, msg, wparam, lparam,
@@ -234,7 +381,13 @@ fn dispatch_message_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
         return result;
     }
     if let Some(proc) = crate::vm::windows::user32::window::window_proc_for_hwnd(hwnd) {
-        if proc != 0 && _vm.contains_addr(proc) {
+        let in_vm = proc != 0 && _vm.contains_addr(proc);
+        if trace_msg {
+            eprintln!(
+                "[pe_vm] DispatchMessageA wndproc=0x{proc:08X} in_vm={in_vm}"
+            );
+        }
+        if in_vm {
             let args = [
                 Value::U32(hwnd),
                 Value::U32(msg),
@@ -243,8 +396,20 @@ fn dispatch_message_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
             ];
             return _vm.execute_at_with_stack(proc, &args).unwrap_or(0);
         }
+    } else if trace_msg {
+        eprintln!("[pe_vm] DispatchMessageA wndproc missing");
     }
     0
+}
+
+fn dispatch_message_w(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    dispatch_message_a(_vm, _stack_ptr)
+}
+
+fn post_quit_message(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (exit_code,) = vm_args!(vm, stack_ptr; u32);
+    queue_thread_message(vm, vm.thread_id(), 0, WM_QUIT, exit_code, 0);
+    1
 }
 
 fn is_shift_jis_lead(byte: u8) -> bool {
@@ -253,26 +418,22 @@ fn is_shift_jis_lead(byte: u8) -> bool {
 
 fn set_timer(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (hwnd, timer_id, elapse, callback) = vm_args!(vm, stack_ptr; u32, u32, u32, u32);
-    let resolved_id = if timer_id == 0 { 1 } else { timer_id };
-
-    if callback != 0 {
-        let args = [
-            Value::U32(hwnd),
-            Value::U32(WM_TIMER),
-            Value::U32(resolved_id),
-            Value::U32(elapse),
-        ];
-        let _ = vm.execute_at_with_stack(callback, &args);
-        let _ = vm.execute_at_with_stack(callback, &args);
-    } else {
-        queue_thread_message(vm, hwnd, WM_TIMER, resolved_id, 0);
+    if std::env::var("PE_VM_TRACE_MSG").is_ok() {
+        eprintln!(
+            "[pe_vm] SetTimer hwnd=0x{hwnd:08X} id=0x{timer_id:08X} elapse={elapse} callback=0x{callback:08X}"
+        );
     }
-
-    resolved_id
+    vm.set_user_timer(hwnd, timer_id, elapse, callback)
 }
 
-fn kill_timer(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    1
+fn kill_timer(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (hwnd, timer_id) = vm_args!(vm, stack_ptr; u32, u32);
+    if std::env::var("PE_VM_TRACE_MSG").is_ok() {
+        eprintln!(
+            "[pe_vm] KillTimer hwnd=0x{hwnd:08X} id=0x{timer_id:08X}"
+        );
+    }
+    vm.kill_user_timer(hwnd, timer_id) as u32
 }
 
 fn load_image_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
@@ -308,8 +469,16 @@ fn load_image_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     handle
 }
 
-fn queue_thread_message(vm: &mut Vm, hwnd: u32, msg: u32, wparam: u32, lparam: u32) {
+fn queue_thread_message(
+    vm: &mut Vm,
+    thread_id: u32,
+    hwnd: u32,
+    msg: u32,
+    wparam: u32,
+    lparam: u32,
+) {
     vm.queue_thread_message(ThreadMessage {
+        thread_id,
         hwnd,
         msg,
         wparam,
@@ -331,11 +500,7 @@ fn write_message(vm: &mut Vm, msg_ptr: u32, message: ThreadMessage) {
 }
 
 fn message_time_millis() -> u32 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    START
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_millis() as u32
+    crate::vm::windows::kernel32::tick_count_millis() as u32
 }
 
 struct BmpInfo {

@@ -2,11 +2,22 @@
 #![allow(non_snake_case)]
 
 use crate::vm::Vm;
+use crate::vm::windows::clr;
 
 pub const DLL_NAME: &str = "mscoree.dll";
 
-define_stub_fn!(DLL_NAME, _CorExeMain, 0);
-define_stub_fn!(DLL_NAME, _CorExeMain2, 0);
+fn _CorExeMain(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    match clr::execute_managed_entry(vm) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("[pe_vm] CLR execute failed: {err}");
+            0
+        }
+    }
+}
+fn _CorExeMain2(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    _CorExeMain(vm, _stack_ptr)
+}
 define_stub_fn!(DLL_NAME, _CorImageUnloading, 0);
 define_stub_fn!(DLL_NAME, _CorValidateImage, 0);
 

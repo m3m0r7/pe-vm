@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use crate::vm::Vm;
+use std::sync::Mutex;
 
 const DLL: &str = "MSVCR100.dll";
 
@@ -76,6 +77,13 @@ define_stub_fn!(DLL, i10_output, 0);
 define_stub_fn!(DLL, stringtold, 0);
 define_stub_fn!(DLL, stringtold_l, 0);
 
+fn ftol(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    match vm.fpu_pop() {
+        Ok(value) => value as i32 as u32,
+        Err(_) => 0,
+    }
+}
+
 // Search and sort
 define_stub_fn!(DLL, bsearch_impl, 0);
 define_stub_fn!(DLL, bsearch_s_impl, 0);
@@ -87,15 +95,157 @@ define_stub_fn!(DLL, lsearch_impl, 0);
 define_stub_fn!(DLL, lsearch_s_impl, 0);
 
 // Random numbers
-define_stub_fn!(DLL, rand_impl, 0);
-define_stub_fn!(DLL, rand_s_impl, 0);
-define_stub_fn!(DLL, srand_impl, 0);
+static RAND_STATE: Mutex<u32> = Mutex::new(1);
+
+fn next_rand_state() -> u32 {
+    let mut state = RAND_STATE.lock().unwrap();
+    *state = state.wrapping_mul(214013).wrapping_add(2531011);
+    *state
+}
+
+fn rand_impl(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let state = next_rand_state();
+    (state >> 16) & 0x7fff
+}
+
+fn srand_impl(_vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (seed,) = vm_args!(_vm, stack_ptr; u32);
+    if let Ok(mut state) = RAND_STATE.lock() {
+        *state = seed;
+    }
+    0
+}
+
+fn rand_s_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (out_ptr,) = vm_args!(vm, stack_ptr; u32);
+    if out_ptr == 0 {
+        return 22; // EINVAL
+    }
+    let value = next_rand_state();
+    let _ = vm.write_u32(out_ptr, value);
+    0
+}
 
 // Environment
-define_stub_fn!(DLL, getenv_impl, 0);
-define_stub_fn!(DLL, getenv_s_impl, 0);
-define_stub_fn!(DLL, wgetenv_impl, 0);
-define_stub_fn!(DLL, wgetenv_s_impl, 0);
+fn alloc_c_string(vm: &mut Vm, value: &str) -> u32 {
+    let mut bytes = value.as_bytes().to_vec();
+    bytes.push(0);
+    vm.alloc_bytes(&bytes, 1).unwrap_or(0)
+}
+
+fn alloc_wide_string(vm: &mut Vm, value: &str) -> u32 {
+    let mut units: Vec<u16> = value.encode_utf16().collect();
+    units.push(0);
+    let mut bytes = Vec::with_capacity(units.len() * 2);
+    for unit in units {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    vm.alloc_bytes(&bytes, 2).unwrap_or(0)
+}
+
+fn write_c_string(vm: &mut Vm, dst: u32, max_len: usize, value: &str) -> usize {
+    if dst == 0 || max_len == 0 {
+        return 0;
+    }
+    let bytes = value.as_bytes();
+    let write_len = bytes.len().min(max_len.saturating_sub(1));
+    let _ = vm.write_bytes(dst, &bytes[..write_len]);
+    let _ = vm.write_u8(dst.wrapping_add(write_len as u32), 0);
+    write_len
+}
+
+fn write_wide_string(vm: &mut Vm, dst: u32, max_len: usize, value: &str) -> usize {
+    if dst == 0 || max_len == 0 {
+        return 0;
+    }
+    let units: Vec<u16> = value.encode_utf16().collect();
+    let write_len = units.len().min(max_len.saturating_sub(1));
+    for (idx, unit) in units.iter().take(write_len).enumerate() {
+        let _ = vm.write_u16(dst.wrapping_add((idx * 2) as u32), *unit);
+    }
+    let _ = vm.write_u16(dst.wrapping_add((write_len * 2) as u32), 0);
+    write_len
+}
+
+fn getenv_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (name_ptr,) = vm_args!(vm, stack_ptr; u32);
+    let name = read_str_arg!(vm, name_ptr);
+    if name.is_empty() {
+        return 0;
+    }
+    let Some(value) = vm.env_value(&name).map(|value| value.to_string()) else {
+        return 0;
+    };
+    alloc_c_string(vm, &value)
+}
+
+fn getenv_s_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (required_ptr, buffer_ptr, size, name_ptr) = vm_args!(vm, stack_ptr; u32, u32, usize, u32);
+    let name = read_str_arg!(vm, name_ptr);
+    if name.is_empty() {
+        if required_ptr != 0 {
+            let _ = vm.write_u32(required_ptr, 0);
+        }
+        if buffer_ptr != 0 && size > 0 {
+            let _ = vm.write_u8(buffer_ptr, 0);
+        }
+        return 22; // EINVAL
+    }
+    let value = vm.env_value(&name).unwrap_or("").to_string();
+    let required = value.len() + 1;
+    if required_ptr != 0 {
+        let _ = vm.write_u32(required_ptr, required as u32);
+    }
+    if buffer_ptr == 0 || size == 0 {
+        return 0;
+    }
+    if size < required {
+        let _ = vm.write_u8(buffer_ptr, 0);
+        return 34; // ERANGE
+    }
+    let _ = write_c_string(vm, buffer_ptr, size, &value);
+    0
+}
+
+fn wgetenv_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (name_ptr,) = vm_args!(vm, stack_ptr; u32);
+    let name = read_wstr_arg!(vm, name_ptr);
+    if name.is_empty() {
+        return 0;
+    }
+    let Some(value) = vm.env_value(&name).map(|value| value.to_string()) else {
+        return 0;
+    };
+    alloc_wide_string(vm, &value)
+}
+
+fn wgetenv_s_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (required_ptr, buffer_ptr, size, name_ptr) = vm_args!(vm, stack_ptr; u32, u32, usize, u32);
+    let name = read_wstr_arg!(vm, name_ptr);
+    if name.is_empty() {
+        if required_ptr != 0 {
+            let _ = vm.write_u32(required_ptr, 0);
+        }
+        if buffer_ptr != 0 && size > 0 {
+            let _ = vm.write_u16(buffer_ptr, 0);
+        }
+        return 22; // EINVAL
+    }
+    let value = vm.env_value(&name).unwrap_or("").to_string();
+    let required = value.encode_utf16().count() + 1;
+    if required_ptr != 0 {
+        let _ = vm.write_u32(required_ptr, required as u32);
+    }
+    if buffer_ptr == 0 || size == 0 {
+        return 0;
+    }
+    if size < required {
+        let _ = vm.write_u16(buffer_ptr, 0);
+        return 34; // ERANGE
+    }
+    let _ = write_wide_string(vm, buffer_ptr, size, &value);
+    0
+}
 define_stub_fn!(DLL, putenv_impl, 0);
 define_stub_fn!(DLL, putenv_s_impl, 0);
 define_stub_fn!(DLL, wputenv_impl, 0);
@@ -119,14 +269,86 @@ define_stub_fn!(DLL, wfullpath_impl, 0);
 
 // Process control
 define_stub_fn!(DLL, abort_impl, 0);
-define_stub_fn!(DLL, exit_impl, 0);
-define_stub_fn!(DLL, quick_exit_impl, 0);
-define_stub_fn!(DLL, at_quick_exit_impl, 0);
-define_stub_fn!(DLL, cexit_impl, 0);
-define_stub_fn!(DLL, c_exit_impl, 0);
-define_stub_fn!(DLL, atexit_impl, 0);
 define_stub_fn!(DLL, system_impl, 0);
 define_stub_fn!(DLL, wsystem_impl, 0);
+
+fn ensure_onexit_table(vm: &mut Vm) -> u32 {
+    let table_ptr = vm.default_onexit_table();
+    if table_ptr != 0 {
+        return table_ptr;
+    }
+    let zero = [0u8; 12];
+    let table_ptr = vm.alloc_bytes(&zero, 4).unwrap_or(0);
+    if table_ptr != 0 {
+        vm.set_default_onexit_table(table_ptr);
+        vm.onexit_table_mut(table_ptr).clear();
+    }
+    table_ptr
+}
+
+fn run_onexit_table(vm: &mut Vm) {
+    let table_ptr = vm.default_onexit_table();
+    if table_ptr == 0 {
+        return;
+    }
+    let entries = vm.take_onexit_table(table_ptr);
+    for func in entries.into_iter().rev() {
+        if func == 0 {
+            continue;
+        }
+        let _ = vm.execute_at_with_stack(func, &[]);
+    }
+}
+
+fn exit_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (exit_code,) = vm_args!(vm, stack_ptr; u32);
+    run_onexit_table(vm);
+    let _ = vm.write_u32(stack_ptr, 0);
+    exit_code
+}
+
+fn quick_exit_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (exit_code,) = vm_args!(vm, stack_ptr; u32);
+    run_onexit_table(vm);
+    let _ = vm.write_u32(stack_ptr, 0);
+    exit_code
+}
+
+fn at_quick_exit_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (func,) = vm_args!(vm, stack_ptr; u32);
+    if func == 0 {
+        return 1;
+    }
+    let table_ptr = ensure_onexit_table(vm);
+    if table_ptr == 0 {
+        return 1;
+    }
+    vm.onexit_table_mut(table_ptr).push(func);
+    0
+}
+
+fn cexit_impl(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    run_onexit_table(vm);
+    0
+}
+
+fn c_exit_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let _ = vm.write_u32(stack_ptr, 0);
+    0
+}
+
+fn atexit_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (func,) = vm_args!(vm, stack_ptr; u32);
+    if func == 0 {
+        return 1;
+    }
+    let table_ptr = ensure_onexit_table(vm);
+    if table_ptr == 0 {
+        return 1;
+    }
+    vm.onexit_table_mut(table_ptr).push(func);
+    0
+}
 
 // Byte swap
 define_stub_fn!(DLL, byteswap_ushort, 0);
@@ -150,12 +372,74 @@ define_stub_fn!(DLL, invalid_parameter, 0);
 define_stub_fn!(DLL, invalid_parameter_noinfo, 0);
 define_stub_fn!(DLL, invalid_parameter_noinfo_noreturn, 0);
 define_stub_fn!(DLL, invoke_watson, 0);
-define_stub_fn!(DLL, errno_impl, 0);
-define_stub_fn!(DLL, doserrno_impl, 0);
-define_stub_fn!(DLL, set_errno_impl, 0);
-define_stub_fn!(DLL, get_errno_impl, 0);
-define_stub_fn!(DLL, set_doserrno_impl, 0);
-define_stub_fn!(DLL, get_doserrno_impl, 0);
+fn ensure_errno_addr(vm: &mut Vm, dos: bool) -> u32 {
+    let current = if dos { vm.doserrno_addr } else { vm.errno_addr };
+    if current != 0 {
+        return current;
+    }
+    let zero = 0u32.to_le_bytes();
+    let addr = vm.alloc_bytes(&zero, 4).unwrap_or(0);
+    if dos {
+        vm.doserrno_addr = addr;
+    } else {
+        vm.errno_addr = addr;
+    }
+    addr
+}
+
+fn errno_impl(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    ensure_errno_addr(vm, false)
+}
+
+fn doserrno_impl(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    ensure_errno_addr(vm, true)
+}
+
+fn set_errno_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (value,) = vm_args!(vm, stack_ptr; i32);
+    let addr = ensure_errno_addr(vm, false);
+    if addr != 0 {
+        let _ = vm.write_u32(addr, value as u32);
+    }
+    0
+}
+
+fn get_errno_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (out_ptr,) = vm_args!(vm, stack_ptr; u32);
+    let addr = ensure_errno_addr(vm, false);
+    let value = if addr == 0 {
+        0
+    } else {
+        vm.read_u32(addr).unwrap_or(0)
+    };
+    if out_ptr != 0 {
+        let _ = vm.write_u32(out_ptr, value);
+    }
+    0
+}
+
+fn set_doserrno_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (value,) = vm_args!(vm, stack_ptr; u32);
+    let addr = ensure_errno_addr(vm, true);
+    if addr != 0 {
+        let _ = vm.write_u32(addr, value);
+    }
+    0
+}
+
+fn get_doserrno_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (out_ptr,) = vm_args!(vm, stack_ptr; u32);
+    let addr = ensure_errno_addr(vm, true);
+    let value = if addr == 0 {
+        0
+    } else {
+        vm.read_u32(addr).unwrap_or(0)
+    };
+    if out_ptr != 0 {
+        let _ = vm.write_u32(out_ptr, value);
+    }
+    0
+}
 define_stub_fn!(DLL, strerror_impl, 0);
 define_stub_fn!(DLL, sys_errlist, 0);
 define_stub_fn!(DLL, sys_nerr, 0);
@@ -180,6 +464,7 @@ pub fn register(vm: &mut Vm) {
     vm.register_import(DLL, "_strtoi64_l", strtoll_impl);
     vm.register_import(DLL, "_strtoui64", strtoull_impl);
     vm.register_import(DLL, "_strtoui64_l", strtoull_impl);
+    vm.register_import(DLL, "_ftol", ftol);
 
     // Wide integer conversion
     vm.register_import(DLL, "_wtoi", wtoi_impl);

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -94,6 +94,7 @@ struct VmSettings {
     execution_limit: Option<u64>,
     heap_size: Option<u64>,
     paths: PathMapping,
+    env: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Default)]
@@ -121,6 +122,7 @@ struct VmSectionRaw {
     execution_limit: Option<u64>,
     heap_size: Option<u64>,
     paths: Option<YamlValue>,
+    env: Option<YamlValue>,
 }
 
 #[derive(Default, Deserialize)]
@@ -203,6 +205,9 @@ pub(crate) fn apply_vm_settings(
     if let Some(size) = settings.vm.heap_size {
         config = config.heap_size(size);
     }
+    if !settings.vm.env.is_empty() {
+        config = config.env(settings.vm.env.clone());
+    }
     let mut paths = config.paths_ref().clone();
     apply_settings_paths(&mut paths, settings);
     if paths.is_empty() {
@@ -274,6 +279,9 @@ impl Settings {
             if let Some(paths) = vm.paths {
                 settings.vm.paths = parse_paths(&paths);
             }
+            if let Some(env) = vm.env {
+                settings.vm.env = parse_env(&env);
+            }
         }
         if let Some(pe) = raw.pe {
             if let Some(paths) = pe.paths {
@@ -316,6 +324,7 @@ impl Settings {
             self.vm.heap_size = other.vm.heap_size;
         }
         merge_paths(&mut self.vm.paths, &other.vm.paths);
+        merge_env(&mut self.vm.env, &other.vm.env);
         merge_paths(&mut self.pe.paths, &other.pe.paths);
         if other.sandbox.is_some() {
             self.sandbox = other.sandbox;
@@ -332,6 +341,7 @@ impl Settings {
             && self.vm.execution_limit.is_none()
             && self.vm.heap_size.is_none()
             && self.vm.paths.is_empty()
+            && self.vm.env.is_empty()
             && self.pe.paths.is_empty()
             && self.sandbox.is_none()
     }
@@ -381,6 +391,24 @@ fn parse_paths(value: &YamlValue) -> PathMapping {
     out
 }
 
+fn parse_env(value: &YamlValue) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    match value {
+        YamlValue::Mapping(map) => {
+            merge_env_map(&mut out, map);
+        }
+        YamlValue::Sequence(seq) => {
+            for item in seq {
+                if let YamlValue::Mapping(map) = item {
+                    merge_env_map(&mut out, map);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 fn merge_yaml_map(out: &mut PathMapping, map: &serde_yaml::Mapping) {
     for (key, value) in map {
         let Some(key) = key.as_str() else { continue };
@@ -388,6 +416,24 @@ fn merge_yaml_map(out: &mut PathMapping, map: &serde_yaml::Mapping) {
             continue;
         };
         out.insert(key.to_string(), value.to_string());
+    }
+}
+
+fn merge_env_map(out: &mut BTreeMap<String, String>, map: &serde_yaml::Mapping) {
+    for (key, value) in map {
+        let Some(key) = key.as_str() else { continue };
+        if let Some(value) = yaml_scalar_to_string(value) {
+            out.insert(key.to_string(), value);
+        }
+    }
+}
+
+fn yaml_scalar_to_string(value: &YamlValue) -> Option<String> {
+    match value {
+        YamlValue::String(text) => Some(text.clone()),
+        YamlValue::Number(num) => Some(num.to_string()),
+        YamlValue::Bool(value) => Some(if *value { "true" } else { "false" }.to_string()),
+        _ => None,
     }
 }
 
@@ -504,6 +550,12 @@ fn load_registry_paths(paths: &[String]) -> Result<windows::registry::Registry, 
 }
 
 fn merge_paths(base: &mut PathMapping, extra: &PathMapping) {
+    for (key, value) in extra {
+        base.insert(key.clone(), value.clone());
+    }
+}
+
+fn merge_env(base: &mut BTreeMap<String, String>, extra: &BTreeMap<String, String>) {
     for (key, value) in extra {
         base.insert(key.clone(), value.clone());
     }

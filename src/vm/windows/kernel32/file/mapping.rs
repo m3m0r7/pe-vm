@@ -58,12 +58,21 @@ fn create_file_mapping_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
         );
     }
 
-    // Get file size if handle is valid
-    let size = if file_handle != INVALID_HANDLE_VALUE && file_handle != 0 {
-        vm.file_size(file_handle).unwrap_or(0) as usize
+    let requested_size_u64 = ((size_high as u64) << 32) | (size_low as u64);
+    let requested_size = usize::try_from(requested_size_u64).unwrap_or(usize::MAX);
+    let pagefile = file_handle == INVALID_HANDLE_VALUE;
+
+    let size = if pagefile {
+        requested_size
+    } else if file_handle == 0 {
+        0
     } else {
-        // Page file backed mapping
-        ((size_high as usize) << 32) | (size_low as usize)
+        let file_size = vm.file_size(file_handle).unwrap_or(0) as usize;
+        if requested_size == 0 {
+            file_size
+        } else {
+            file_size.max(requested_size)
+        }
     };
 
     if size == 0 {
@@ -75,7 +84,7 @@ fn create_file_mapping_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     }
 
     // Allocate mapping handle
-    match vm.create_file_mapping(file_handle, size) {
+    match vm.create_file_mapping(file_handle, size, pagefile) {
         Some(mapping_handle) => {
             if std::env::var("PE_VM_TRACE").is_ok() {
                 eprintln!(

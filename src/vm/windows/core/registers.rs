@@ -1,4 +1,5 @@
 use crate::vm::*;
+use std::sync::OnceLock;
 
 // Register index helpers to avoid repeating match ladders.
 macro_rules! reg32_read {
@@ -69,6 +70,16 @@ impl Vm {
     }
 
     pub(crate) fn set_eip(&mut self, value: u32) {
+        if let Some(targets) = trace_eip_set_targets() {
+            if targets.contains(&value) {
+                eprintln!(
+                    "[pe_vm] set_eip from=0x{:08X} to=0x{:08X} tid=0x{:08X}",
+                    self.regs.eip,
+                    value,
+                    self.thread_id()
+                );
+            }
+        }
         self.regs.eip = value;
     }
 
@@ -153,4 +164,42 @@ impl Vm {
     pub(crate) fn gs_base(&self) -> u32 {
         self.gs_base
     }
+}
+
+fn trace_eip_set_targets() -> Option<Vec<u32>> {
+    static TRACE_SET: OnceLock<Option<Vec<u32>>> = OnceLock::new();
+    TRACE_SET
+        .get_or_init(|| {
+            let raw = std::env::var("PE_VM_TRACE_EIP_SET").ok()?;
+            let mut list = Vec::new();
+            for token in raw.split(|ch: char| ch == ',' || ch.is_whitespace()) {
+                let token = token.trim();
+                if token.is_empty() {
+                    continue;
+                }
+                if let Some(value) = parse_trace_eip_set(token) {
+                    list.push(value);
+                }
+            }
+            if list.is_empty() {
+                None
+            } else {
+                Some(list)
+            }
+        })
+        .clone()
+}
+
+fn parse_trace_eip_set(value: &str) -> Option<u32> {
+    let trimmed = value.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    if let Ok(parsed) = trimmed.parse::<u32>() {
+        return Some(parsed);
+    }
+    u32::from_str_radix(trimmed, 16).ok()
 }

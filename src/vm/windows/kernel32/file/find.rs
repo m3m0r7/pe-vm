@@ -1,7 +1,8 @@
-use crate::vm::state::{FindEntry, FindHandle};
+use crate::vm::state::{EventHandle, FindEntry, FindHandle};
 use crate::vm::Vm;
 
 use super::constants::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+use super::helpers::read_w_string;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,6 +21,12 @@ pub(super) fn register(vm: &mut Vm) {
         "FindFirstFileA",
         crate::vm::stdcall_args(2),
         find_first_file_a,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
+        "FindFirstFileW",
+        crate::vm::stdcall_args(2),
+        find_first_file_w,
     );
     vm.register_import_stdcall(
         "KERNEL32.dll",
@@ -45,6 +52,24 @@ pub(super) fn register(vm: &mut Vm) {
         crate::vm::stdcall_args(2),
         find_next_file_w,
     );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
+        "FindFirstChangeNotificationW",
+        crate::vm::stdcall_args(3),
+        find_first_change_notification_w,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
+        "FindNextChangeNotification",
+        crate::vm::stdcall_args(1),
+        find_next_change_notification,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
+        "FindCloseChangeNotification",
+        crate::vm::stdcall_args(1),
+        find_close_change_notification,
+    );
 }
 
 fn find_close(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
@@ -64,6 +89,16 @@ fn find_first_file_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     }
     let guest_path = read_wide_or_utf16le_str!(_vm, path_ptr);
     find_first_file_common(_vm, &guest_path, out_ptr, false)
+}
+
+fn find_first_file_w(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (path_ptr, out_ptr) = vm_args!(_vm, _stack_ptr; u32, u32);
+    if path_ptr == 0 || out_ptr == 0 {
+        _vm.set_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+    let guest_path = read_w_string(_vm, path_ptr);
+    find_first_file_common(_vm, &guest_path, out_ptr, true)
 }
 
 fn find_first_file_ex_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
@@ -96,6 +131,46 @@ fn find_next_file_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
 fn find_next_file_w(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     let (handle, out_ptr) = vm_args!(_vm, _stack_ptr; u32, u32);
     find_next_file_common(_vm, handle, out_ptr, true)
+}
+
+fn find_first_change_notification_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (path_ptr, _watch_subtree, _filter) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    if path_ptr == 0 {
+        vm.set_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+    let _path = read_w_string(vm, path_ptr);
+    let handle = vm.event_next_handle;
+    vm.event_next_handle = vm.event_next_handle.wrapping_add(1);
+    vm.event_handles.insert(
+        handle,
+        EventHandle {
+            manual_reset: true,
+            signaled: true,
+            name: None,
+        },
+    );
+    vm.set_last_error(0);
+    handle
+}
+
+fn find_next_change_notification(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (handle,) = vm_args!(vm, stack_ptr; u32);
+    if let Some(event) = vm.event_handles.get_mut(&handle) {
+        event.signaled = true;
+        vm.set_last_error(0);
+        1
+    } else {
+        vm.set_last_error(ERROR_FILE_NOT_FOUND);
+        0
+    }
+}
+
+fn find_close_change_notification(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (handle,) = vm_args!(vm, stack_ptr; u32);
+    vm.event_handles.remove(&handle);
+    vm.set_last_error(0);
+    1
 }
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;

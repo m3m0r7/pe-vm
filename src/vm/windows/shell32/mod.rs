@@ -1,10 +1,9 @@
 //! SHELL32 stubs for shell execution helpers.
 
 pub const DLL_NAME: &str = "SHELL32.dll";
+const E_NOTIMPL: u32 = 0x8000_4001;
 
 use crate::vm::Vm;
-
-define_stub_fn!(DLL_NAME, sh_browse_for_folder_a, 0);
 
 // Register shell entry points that may be imported by GUI DLLs.
 pub fn register(vm: &mut Vm) {
@@ -13,6 +12,12 @@ pub fn register(vm: &mut Vm) {
         "ShellExecuteA",
         crate::vm::stdcall_args(6),
         shell_execute_a,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "ShellExecuteW",
+        crate::vm::stdcall_args(6),
+        shell_execute_w,
     );
     vm.register_import_stdcall(
         DLL_NAME,
@@ -28,15 +33,51 @@ pub fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         DLL_NAME,
+        "SHBrowseForFolderW",
+        crate::vm::stdcall_args(1),
+        sh_browse_for_folder_w,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "SHGetMalloc",
+        crate::vm::stdcall_args(1),
+        sh_get_malloc,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "SHGetSpecialFolderLocation",
+        crate::vm::stdcall_args(3),
+        sh_get_special_folder_location,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
         "SHGetPathFromIDListA",
         crate::vm::stdcall_args(2),
         sh_get_path_from_id_list_a,
     );
     vm.register_import_stdcall(
         DLL_NAME,
+        "SHGetPathFromIDListW",
+        crate::vm::stdcall_args(2),
+        sh_get_path_from_id_list_w,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
         "SHGetFileInfoA",
         crate::vm::stdcall_args(5),
         sh_get_file_info_a,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "SHGetFileInfoW",
+        crate::vm::stdcall_args(5),
+        sh_get_file_info_w,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "Shell_NotifyIconW",
+        crate::vm::stdcall_args(2),
+        shell_notify_icon_w,
     );
 }
 
@@ -53,6 +94,21 @@ fn shell_execute_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
         );
     }
     // ShellExecuteA returns > 32 on success.
+    33
+}
+
+fn shell_execute_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_hwnd, verb_ptr, file_ptr, params_ptr, dir_ptr, show_cmd) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32, u32);
+    let verb = read_wstr_arg!(vm, verb_ptr);
+    let file = read_wstr_arg!(vm, file_ptr);
+    let params = read_wstr_arg!(vm, params_ptr);
+    let dir = read_wstr_arg!(vm, dir_ptr);
+    if std::env::var("PE_VM_TRACE").is_ok() || std::env::var("PE_VM_TRACE_DIALOG").is_ok() {
+        eprintln!(
+            "[pe_vm] ShellExecuteW verb={verb:?} file={file:?} params={params:?} dir={dir:?} show={show_cmd}"
+        );
+    }
     33
 }
 
@@ -89,7 +145,6 @@ fn shell_execute_ex_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
 }
 
 fn sh_get_path_from_id_list_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
-    crate::vm::windows::check_stub(vm, DLL_NAME, "SHGetPathFromIDListA");
     let (_, buffer) = vm_args!(vm, stack_ptr; u32, u32);
     if buffer != 0 {
         let mut path = vm.default_guest_root();
@@ -105,6 +160,47 @@ fn sh_get_path_from_id_list_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     }
 }
 
+fn sh_browse_for_folder_a(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0
+}
+
+fn sh_browse_for_folder_w(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0
+}
+
+fn sh_get_malloc(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (out_ptr,) = vm_args!(vm, stack_ptr; u32);
+    if out_ptr != 0 {
+        let _ = vm.write_u32(out_ptr, 0);
+    }
+    E_NOTIMPL
+}
+
+fn sh_get_special_folder_location(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_hwnd, _csidl, out_ptr) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    if out_ptr != 0 {
+        let _ = vm.write_u32(out_ptr, 0);
+    }
+    E_NOTIMPL
+}
+
+fn sh_get_path_from_id_list_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_, buffer) = vm_args!(vm, stack_ptr; u32, u32);
+    if buffer == 0 {
+        return 0;
+    }
+    let mut path = vm.default_guest_root();
+    if !path.ends_with(['\\', '/']) {
+        path.push('\\');
+    }
+    let mut units: Vec<u16> = path.encode_utf16().collect();
+    units.push(0);
+    for (idx, unit) in units.into_iter().enumerate() {
+        let _ = vm.write_u16(buffer + (idx as u32) * 2, unit);
+    }
+    1
+}
+
 fn sh_get_file_info_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (_path_ptr, _attrs, info_ptr, info_size, _flags) =
         vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
@@ -112,6 +208,20 @@ fn sh_get_file_info_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
         return 0;
     }
     let _ = vm.memset(info_ptr, 0, info_size as usize);
+    1
+}
+
+fn sh_get_file_info_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_path_ptr, _attrs, info_ptr, info_size, _flags) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    if info_ptr == 0 || info_size == 0 {
+        return 0;
+    }
+    let _ = vm.memset(info_ptr, 0, info_size as usize);
+    1
+}
+
+fn shell_notify_icon_w(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     1
 }
 

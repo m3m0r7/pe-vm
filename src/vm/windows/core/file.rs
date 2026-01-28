@@ -151,6 +151,9 @@ impl Vm {
             return Some(0);
         }
         let path = file.path.clone();
+        if path.ends_with("pe_vm_stdout") || path.ends_with("pe_vm_stderr") {
+            self.write_stdout(&String::from_utf8_lossy(bytes));
+        }
         let data = self.virtual_files.entry(path.clone()).or_default();
         let start = file.cursor;
         let end = start + bytes.len();
@@ -193,12 +196,33 @@ impl Vm {
     }
 
     /// Create a file mapping object
-    pub(crate) fn create_file_mapping(&mut self, file_handle: u32, size: usize) -> Option<u32> {
+    pub(crate) fn create_file_mapping(
+        &mut self,
+        file_handle: u32,
+        size: usize,
+        pagefile: bool,
+    ) -> Option<u32> {
         let mapping_handle = self.file_mapping_next_handle;
         self.file_mapping_next_handle = self.file_mapping_next_handle.wrapping_add(1);
 
+        let (file_path, writable) = if pagefile {
+            (None, false)
+        } else {
+            let file = self.file_handles.get(&file_handle)?;
+            (Some(file.path.clone()), file.writable)
+        };
+
         self.file_mappings
-            .insert(mapping_handle, FileMapping { file_handle, size });
+            .insert(
+                mapping_handle,
+                FileMapping {
+                    file_handle,
+                    size,
+                    file_path,
+                    writable,
+                    pagefile,
+                },
+            );
 
         Some(mapping_handle)
     }
@@ -211,19 +235,18 @@ impl Vm {
         bytes_to_map: usize,
     ) -> Option<u32> {
         let mapping = self.file_mappings.get(&mapping_handle)?;
-        let file_handle = mapping.file_handle;
         let mapping_size = mapping.size;
+        let pagefile = mapping.pagefile;
+        let file_path = mapping.file_path.clone();
 
-        // Get the file data
-        let file = self.file_handles.get(&file_handle)?;
-        let file_path = file.path.clone();
-        let data = self.virtual_files.get(&file_path)?.clone();
-
-        // Calculate actual size to map
+        if offset >= mapping_size {
+            return None;
+        }
+        let remaining = mapping_size - offset;
         let actual_size = if bytes_to_map == 0 {
-            mapping_size.saturating_sub(offset)
+            remaining
         } else {
-            bytes_to_map.min(mapping_size.saturating_sub(offset))
+            bytes_to_map.min(remaining)
         };
 
         if actual_size == 0 {
@@ -236,11 +259,25 @@ impl Vm {
             return None;
         }
 
-        // Copy file data to the allocated memory
-        let start = offset.min(data.len());
-        let end = (offset + actual_size).min(data.len());
-        if end > start {
-            let _ = self.write_bytes(base_addr, &data[start..end]);
+        if !pagefile {
+            let Some(file_path) = file_path.as_ref() else {
+                return None;
+            };
+            let bytes = {
+                let data = self.virtual_files.entry(file_path.clone()).or_default();
+                let end = offset + actual_size;
+                if data.len() < end {
+                    data.resize(end, 0);
+                }
+                if end > offset {
+                    data[offset..end].to_vec()
+                } else {
+                    Vec::new()
+                }
+            };
+            if !bytes.is_empty() {
+                let _ = self.write_bytes(base_addr, &bytes);
+            }
         }
 
         // Track the mapped view
@@ -250,6 +287,7 @@ impl Vm {
                 mapping_handle,
                 base_addr,
                 size: actual_size,
+                offset,
             },
         );
 
@@ -258,12 +296,44 @@ impl Vm {
 
     /// Unmap a previously mapped view
     pub(crate) fn unmap_view_of_file(&mut self, base_addr: u32) -> bool {
-        if let Some(view) = self.mapped_views.remove(&base_addr) {
-            self.heap_free(view.base_addr);
-            true
-        } else {
-            false
+        let Some(view) = self.mapped_views.remove(&base_addr) else {
+            return false;
+        };
+        let mapping = self.file_mappings.get(&view.mapping_handle).cloned();
+        if let Some(mapping) = mapping {
+            if !mapping.pagefile && mapping.writable {
+                if let Some(file_path) = mapping.file_path.as_ref() {
+                    if let Some(bytes) = self.read_memory_range(view.base_addr, view.size) {
+                        let end = view.offset.saturating_add(bytes.len());
+                        let mut wrote = false;
+                        {
+                            let data = self.virtual_files.entry(file_path.clone()).or_default();
+                            if data.len() < end {
+                                data.resize(end, 0);
+                            }
+                            if end > view.offset {
+                                data[view.offset..end].copy_from_slice(&bytes);
+                                wrote = true;
+                            }
+                        }
+                        if wrote {
+                            self.touch_write_time(file_path);
+                        }
+                    }
+                }
+            }
         }
+        self.heap_free(view.base_addr);
+        true
+    }
+
+    fn read_memory_range(&self, addr: u32, len: usize) -> Option<Vec<u8>> {
+        let offset = addr.checked_sub(self.base)? as usize;
+        let end = offset.checked_add(len)?;
+        if end > self.memory.len() {
+            return None;
+        }
+        Some(self.memory[offset..end].to_vec())
     }
 
     pub(crate) fn compute_file_times(&self, host_path: &str) -> FileTimes {
@@ -321,5 +391,51 @@ impl Vm {
             });
         entry.access = now;
         entry.write = now;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::{Architecture, VmConfig};
+
+    fn create_test_vm() -> Vm {
+        let mut vm = Vm::new(VmConfig::new().architecture(Architecture::X86)).expect("vm");
+        vm.memory = vec![0u8; 0x20000];
+        vm.base = 0x1000;
+        vm.stack_top = 0x1000 + 0x20000 - 4;
+        vm.stack_bottom = vm.stack_top - 0x8000;
+        vm.regs.esp = vm.stack_top;
+        vm.heap_start = 0x2000;
+        vm.heap_end = 0x18000;
+        vm.heap_cursor = vm.heap_start;
+        vm
+    }
+
+    #[test]
+    fn map_view_write_back_updates_file() {
+        let mut vm = create_test_vm();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("pe_vm_map_{unique}.bin"));
+        let guest_path = path.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&path);
+
+        let handle = vm
+            .file_open(&guest_path, true, true, true, true)
+            .expect("open");
+        let mapping = vm
+            .create_file_mapping(handle, 64, false)
+            .expect("mapping");
+        let base = vm.map_view_of_file(mapping, 0, 0).expect("map");
+        vm.write_bytes(base, b"hello").expect("write");
+        assert!(vm.unmap_view_of_file(base));
+        assert!(vm.file_close(handle));
+
+        let data = std::fs::read(&path).expect("read");
+        assert_eq!(&data[..5], b"hello");
+        let _ = std::fs::remove_file(&path);
     }
 }

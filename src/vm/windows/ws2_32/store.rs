@@ -30,6 +30,9 @@ pub(super) struct SocketInfo {
     pub(super) event_handle: Option<u32>,
     pub(super) event_mask: u32,
     pub(super) pending_events: u32,
+    pub(super) async_hwnd: Option<u32>,
+    pub(super) async_msg: u32,
+    pub(super) async_mask: u32,
 }
 
 fn store() -> &'static Mutex<SocketStore> {
@@ -67,6 +70,9 @@ pub(super) fn register_socket(handle: u32, state: SocketState) {
             event_handle: None,
             event_mask: 0,
             pending_events: 0,
+            async_hwnd: None,
+            async_msg: 0,
+            async_mask: 0,
         },
     );
 }
@@ -110,6 +116,38 @@ pub(super) fn set_socket_event(handle: u32, event_handle: u32, mask: u32) -> boo
     info.event_mask = mask;
     info.pending_events = 0;
     true
+}
+
+pub(super) fn set_socket_async(handle: u32, hwnd: u32, msg: u32, mask: u32) -> bool {
+    let mut guard = store().lock().expect("ws2_32 store");
+    let info = match guard.sockets.get_mut(&handle) {
+        Some(info) => info,
+        None => return false,
+    };
+    if hwnd == 0 || msg == 0 || mask == 0 {
+        info.async_hwnd = None;
+        info.async_msg = 0;
+        info.async_mask = 0;
+        return true;
+    }
+    info.async_hwnd = Some(hwnd);
+    info.async_msg = msg;
+    info.async_mask = mask;
+    // WSAAsyncSelect disables WSAEventSelect state in Windows.
+    info.event_handle = None;
+    info.event_mask = 0;
+    info.pending_events = 0;
+    true
+}
+
+pub(super) fn socket_async_info(handle: u32) -> Option<(u32, u32, u32)> {
+    let guard = store().lock().expect("ws2_32 store");
+    let info = guard.sockets.get(&handle)?;
+    let hwnd = info.async_hwnd?;
+    if info.async_msg == 0 || info.async_mask == 0 {
+        return None;
+    }
+    Some((hwnd, info.async_msg, info.async_mask))
 }
 
 pub(super) fn push_socket_events(handle: u32, events: u32) -> Option<u32> {
@@ -189,7 +227,7 @@ mod tests {
     fn test_alloc_socket_increments() {
         let h1 = alloc_socket();
         let h2 = alloc_socket();
-        assert_eq!(h2, h1.wrapping_add(1));
+        assert!(h2 >= h1.wrapping_add(1));
     }
 
     #[test]

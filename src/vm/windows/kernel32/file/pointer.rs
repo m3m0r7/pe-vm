@@ -36,9 +36,21 @@ pub(super) fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         "KERNEL32.dll",
+        "LockFile",
+        crate::vm::stdcall_args(5),
+        lock_file,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
         "UnlockFileEx",
         crate::vm::stdcall_args(5),
         unlock_file_ex,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
+        "UnlockFile",
+        crate::vm::stdcall_args(5),
+        unlock_file,
     );
 }
 
@@ -128,8 +140,20 @@ fn lock_file_ex(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     1
 }
 
+fn lock_file(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_handle, _low, _high, _low_len, _high_len) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    1
+}
+
 fn unlock_file_ex(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     let (_handle, _reserved, _low, _high, _overlapped) =
         vm_args!(_vm, _stack_ptr; u32, u32, u32, u32, u32);
+    1
+}
+
+fn unlock_file(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_handle, _low, _high, _low_len, _high_len) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
     1
 }

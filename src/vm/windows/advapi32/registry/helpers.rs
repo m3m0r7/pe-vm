@@ -7,7 +7,7 @@ use super::constants::{
     HKEY_CLASSES_ROOT, HKEY_CURRENT_CONFIG, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS,
 };
 
-pub(super) fn registry_prefix(vm: &Vm, hkey: u32) -> Result<String, VmError> {
+pub(crate) fn registry_prefix(vm: &Vm, hkey: u32) -> Result<String, VmError> {
     if let Some(path) = vm.registry_handle_path(hkey) {
         return Ok(path.to_string());
     }
@@ -22,7 +22,7 @@ pub(super) fn registry_prefix(vm: &Vm, hkey: u32) -> Result<String, VmError> {
     Ok(prefix.to_string())
 }
 
-pub(super) fn join_key(prefix: &str, subkey: &str) -> String {
+pub(crate) fn join_key(prefix: &str, subkey: &str) -> String {
     if subkey.is_empty() {
         prefix.to_string()
     } else {
@@ -30,14 +30,14 @@ pub(super) fn join_key(prefix: &str, subkey: &str) -> String {
     }
 }
 
-pub(super) fn format_registry_key(prefix: &str, value_name: Option<&str>) -> String {
+pub(crate) fn format_registry_key(prefix: &str, value_name: Option<&str>) -> String {
     match value_name {
         Some(name) => format!("{prefix}@{name}"),
         None => prefix.to_string(),
     }
 }
 
-pub(super) fn resolve_registry_value<'a>(
+pub(crate) fn resolve_registry_value<'a>(
     vm: &Vm,
     registry: &'a crate::vm::windows::registry::Registry,
     key: &str,
@@ -96,7 +96,7 @@ pub(super) fn resolve_registry_value<'a>(
 }
 
 // Map 32-bit registry access to WOW6432Node when present.
-pub(super) fn redirect_wow6432_key(vm: &Vm, key: &str) -> Option<String> {
+pub(crate) fn redirect_wow6432_key(vm: &Vm, key: &str) -> Option<String> {
     if vm.config().architecture_value() != Architecture::X86 {
         return None;
     }
@@ -131,7 +131,7 @@ pub(super) fn redirect_wow6432_key(vm: &Vm, key: &str) -> Option<String> {
     Some(redirected)
 }
 
-pub(super) fn read_bytes(vm: &Vm, ptr: u32, len: usize) -> Vec<u8> {
+pub(crate) fn read_bytes(vm: &Vm, ptr: u32, len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
         out.push(vm.read_u8(ptr + i as u32).unwrap_or(0));
@@ -139,7 +139,7 @@ pub(super) fn read_bytes(vm: &Vm, ptr: u32, len: usize) -> Vec<u8> {
     out
 }
 
-pub(super) fn read_raw_bytes(vm: &Vm, ptr: u32, len: usize) -> String {
+pub(crate) fn read_raw_bytes(vm: &Vm, ptr: u32, len: usize) -> String {
     let mut out = String::new();
     for i in 0..len {
         let byte = vm.read_u8(ptr.wrapping_add(i as u32)).unwrap_or(0);
@@ -151,7 +151,7 @@ pub(super) fn read_raw_bytes(vm: &Vm, ptr: u32, len: usize) -> String {
     out
 }
 
-pub(super) fn read_raw_ascii(vm: &Vm, ptr: u32, len: usize) -> String {
+pub(crate) fn read_raw_ascii(vm: &Vm, ptr: u32, len: usize) -> String {
     let mut out = String::new();
     for i in 0..len {
         let byte = vm.read_u8(ptr.wrapping_add(i as u32)).unwrap_or(0);
@@ -164,11 +164,11 @@ pub(super) fn read_raw_ascii(vm: &Vm, ptr: u32, len: usize) -> String {
     out
 }
 
-pub(super) fn read_string_arg_a(vm: &Vm, ptr: u32) -> String {
+pub(crate) fn read_string_arg_a(vm: &Vm, ptr: u32) -> String {
     read_wide_or_utf16le_str!(vm, ptr)
 }
 
-pub(super) fn read_string_arg_w(vm: &Vm, ptr: u32) -> String {
+pub(crate) fn read_string_arg_w(vm: &Vm, ptr: u32) -> String {
     if ptr == 0 {
         return String::new();
     }
@@ -189,7 +189,7 @@ fn read_w_string(vm: &Vm, ptr: u32) -> String {
     String::from_utf16_lossy(&units)
 }
 
-pub(super) fn is_root_hive(hkey: u32) -> bool {
+pub(crate) fn is_root_hive(hkey: u32) -> bool {
     matches!(
         hkey,
         HKEY_CLASSES_ROOT

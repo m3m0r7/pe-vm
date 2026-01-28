@@ -17,6 +17,7 @@ pub(super) const FD_CLOSE: u32 = 0x20;
 pub(super) const WSAEINVAL: u32 = 10022;
 pub(super) const WSAEWOULDBLOCK: u32 = 10035;
 pub(super) const WSAENOTSOCK: u32 = 10038;
+pub(super) const WSAHOST_NOT_FOUND: u32 = 11001;
 #[cfg(test)]
 pub(super) const WSAETIMEDOUT: u32 = 10060;
 

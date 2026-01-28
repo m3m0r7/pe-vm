@@ -1,5 +1,6 @@
 use crate::pe::PeFile;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use super::exec::{block_cache_invalidate_range, block_cache_on_module_load};
 use super::modules::module_name_from_pe;
@@ -8,6 +9,8 @@ use crate::vm::*;
 
 const NULL_PAGE_LIMIT: u32 = 0x1000;
 const HIGH_NULL_PAGE_START: u32 = 0xFFFF_F000;
+static TRACE_ADDR_RANGES: OnceLock<Option<Vec<(u32, u32)>>> = OnceLock::new();
+static OOB_READ_ZERO_ENABLED: OnceLock<bool> = OnceLock::new();
 
 fn is_null_page(addr: u32, base: u32) -> bool {
     (addr < base && addr < NULL_PAGE_LIMIT) || addr >= HIGH_NULL_PAGE_START
@@ -48,6 +51,7 @@ impl Vm {
         let stack_top = base
             .checked_add(stack_top_offset_u32)
             .ok_or(VmError::OutOfMemory)?;
+        let stack_bottom = stack_top.wrapping_sub(stack_size as u32);
         let fs_base = base
             .checked_add(fs_start_u32)
             .ok_or(VmError::OutOfMemory)?;
@@ -63,6 +67,7 @@ impl Vm {
         self.xmm = [[0u8; 16]; 8];
         self.flags = Flags::default();
         self.stack_top = stack_top;
+        self.stack_bottom = stack_bottom;
         self.stack_depth = 0;
         self.heap_start = heap_start;
         self.heap_end = heap_end;
@@ -74,6 +79,8 @@ impl Vm {
             let _ = self.write_u32(self.fs_base + 0x04, stack_top);
             let _ = self.write_u32(self.fs_base + 0x08, stack_top.wrapping_sub(stack_size as u32));
             let _ = self.write_u32(self.fs_base + 0x18, self.fs_base);
+            let _ = self.write_u32(self.fs_base + 0x20, self.process_id());
+            let _ = self.write_u32(self.fs_base + 0x24, self.thread_id());
         }
         self.gs_base = 0;
         self.imports_by_iat.clear();
@@ -85,7 +92,15 @@ impl Vm {
         self.resource_sizes.clear();
         self.image_path = None;
         self.main_module = Some(base);
+        self.tls_values.clear();
+        self.tls_templates.clear();
+        self.tls_next_index = 1;
+        self.tls_array_ptr = 0;
+        self.tls_array_len = 0;
+        self.tls_values.insert(self.thread_id, Default::default());
         self.modules.clear();
+        self.virtual_modules.clear();
+        self.virtual_next_handle = 0x9000_0000;
         self.modules.push(LoadedModule {
             name: module_name_from_pe(pe),
             guest_path: String::new(),
@@ -94,8 +109,53 @@ impl Vm {
             size: image_size as u32,
             pe: pe.clone(),
         });
+        if let Some(tls) = pe.directories.tls.as_ref() {
+            let _ = self.init_tls_directory(tls, base, pe.optional_header.image_base);
+        }
         block_cache_on_module_load(self);
         self.fpu_reset();
+        self.threads.clear();
+        self.runnable_threads.clear();
+        self.pending_threads.clear();
+        self.threads
+            .insert(self.thread_id, crate::vm::state::ThreadContext::from_vm(self));
+        Ok(())
+    }
+
+    pub(crate) fn run_tls_callbacks(
+        &mut self,
+        pe: &PeFile,
+        module_base: u32,
+        reason: u32,
+    ) -> Result<(), VmError> {
+        let Some(tls) = pe.directories.tls.as_ref() else {
+            return Ok(());
+        };
+        if tls.callbacks.is_empty() {
+            return Ok(());
+        }
+        let delta = module_base.wrapping_sub(pe.optional_header.image_base);
+        for callback in &tls.callbacks {
+            if *callback == 0 {
+                continue;
+            }
+            let addr = callback.wrapping_add(delta);
+            if !self.contains_addr(addr) {
+                continue;
+            }
+            let args = [Value::U32(module_base), Value::U32(reason), Value::U32(0)];
+            if std::env::var("PE_VM_TRACE").is_ok() {
+                eprintln!(
+                    "[pe_vm] tls callback start addr=0x{addr:08X} reason=0x{reason:08X}",
+                );
+            }
+            let result = self.execute_at_with_stack(addr, &args)?;
+            if std::env::var("PE_VM_TRACE").is_ok() {
+                eprintln!(
+                    "[pe_vm] tls callback end addr=0x{addr:08X} result=0x{result:08X}",
+                );
+            }
+        }
         Ok(())
     }
 
@@ -160,6 +220,22 @@ impl Vm {
         ]);
         self.trace_read("read_u32", addr, 4, value);
         Ok(value)
+    }
+
+    pub(crate) fn read_u32_fast(&self, addr: u32) -> Option<u32> {
+        if addr < self.base {
+            return None;
+        }
+        let offset = (addr - self.base) as usize;
+        if offset + 4 > self.memory.len() {
+            return None;
+        }
+        Some(u32::from_le_bytes([
+            self.memory[offset],
+            self.memory[offset + 1],
+            self.memory[offset + 2],
+            self.memory[offset + 3],
+        ]))
     }
 
     pub fn read_u64(&self, addr: u32) -> Result<u64, VmError> {
@@ -228,6 +304,20 @@ impl Vm {
         self.memory[offset..offset + 4].copy_from_slice(&bytes);
         block_cache_invalidate_range(self, addr, 4);
         Ok(())
+    }
+
+    pub(crate) fn write_u32_fast(&mut self, addr: u32, value: u32) -> bool {
+        if addr < self.base {
+            return false;
+        }
+        let offset = (addr - self.base) as usize;
+        if offset + 4 > self.memory.len() {
+            return false;
+        }
+        let bytes = value.to_le_bytes();
+        self.memory[offset..offset + 4].copy_from_slice(&bytes);
+        block_cache_invalidate_range(self, addr, 4);
+        true
     }
 
     pub(crate) fn write_u64(&mut self, addr: u32, value: u64) -> Result<(), VmError> {
@@ -305,7 +395,9 @@ impl Vm {
     }
 
     fn oob_read_zero(&self, addr: u32, len: usize) -> bool {
-        if std::env::var("PE_VM_OOB_READ_ZERO").is_err() {
+        if !*OOB_READ_ZERO_ENABLED
+            .get_or_init(|| std::env::var("PE_VM_OOB_READ_ZERO").is_ok())
+        {
             return false;
         }
         if self.memory.is_empty() {
@@ -412,19 +504,11 @@ impl Vm {
     }
 
     pub(crate) fn trace_read(&self, label: &str, addr: u32, len: usize, value: u32) {
-        let Ok(watch) = std::env::var("PE_VM_TRACE_ADDR") else {
+        let Some(ranges) = trace_addr_ranges() else {
             return;
         };
         let mut hit = false;
-        for token in watch.split(|ch: char| ch == ',' || ch.is_whitespace()) {
-            let token = token.trim();
-            if token.is_empty() {
-                continue;
-            }
-            let (start, end) = match parse_watch_range(token) {
-                Some(range) => range,
-                None => continue,
-            };
+        for &(start, end) in ranges {
             let read_end = addr.saturating_add(len.saturating_sub(1) as u32);
             if read_end < start || addr > end {
                 continue;
@@ -445,19 +529,11 @@ impl Vm {
     }
 
     pub(crate) fn trace_write(&self, label: &str, addr: u32, len: usize, bytes: Option<&[u8]>) {
-        let Ok(watch) = std::env::var("PE_VM_TRACE_ADDR") else {
+        let Some(ranges) = trace_addr_ranges() else {
             return;
         };
         let mut hit = false;
-        for token in watch.split(|ch: char| ch == ',' || ch.is_whitespace()) {
-            let token = token.trim();
-            if token.is_empty() {
-                continue;
-            }
-            let (start, end) = match parse_watch_range(token) {
-                Some(range) => range,
-                None => continue,
-            };
+        for &(start, end) in ranges {
             let write_end = addr.saturating_add(len.saturating_sub(1) as u32);
             if write_end < start || addr > end {
                 continue;
@@ -484,6 +560,29 @@ impl Vm {
             self.regs.eax
         );
     }
+}
+
+fn trace_addr_ranges() -> Option<&'static Vec<(u32, u32)>> {
+    TRACE_ADDR_RANGES
+        .get_or_init(|| {
+            let raw = std::env::var("PE_VM_TRACE_ADDR").ok()?;
+            let mut ranges = Vec::new();
+            for token in raw.split(|ch: char| ch == ',' || ch.is_whitespace()) {
+                let token = token.trim();
+                if token.is_empty() {
+                    continue;
+                }
+                if let Some(range) = parse_watch_range(token) {
+                    ranges.push(range);
+                }
+            }
+            if ranges.is_empty() {
+                None
+            } else {
+                Some(ranges)
+            }
+        })
+        .as_ref()
 }
 
 fn parse_watch_range(token: &str) -> Option<(u32, u32)> {

@@ -2,11 +2,88 @@
 #![allow(dead_code, non_snake_case)]
 
 use crate::vm::Vm;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 const DLL: &str = "MSVCR100.dll";
 
+fn command_line(vm: &Vm) -> String {
+    vm.env_value("PE_VM_COMMAND_LINE")
+        .or_else(|| vm.env_value("PE_VM_CMDLINE"))
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "pe_vm.exe".to_string())
+}
+
+fn alloc_string_a(vm: &mut Vm, value: &str) -> u32 {
+    let mut bytes = value.as_bytes().to_vec();
+    bytes.push(0);
+    vm.alloc_bytes(&bytes, 1).unwrap_or(0)
+}
+
+fn alloc_string_w(vm: &mut Vm, value: &str) -> u32 {
+    let mut utf16: Vec<u16> = value.encode_utf16().collect();
+    utf16.push(0);
+    let mut bytes = Vec::with_capacity(utf16.len() * 2);
+    for unit in utf16 {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    vm.alloc_bytes(&bytes, 2).unwrap_or(0)
+}
+
+fn alloc_u32_ptr(vm: &mut Vm, value: u32) -> u32 {
+    vm.alloc_bytes(&value.to_le_bytes(), 4).unwrap_or(0)
+}
+
+fn build_argv_a(vm: &mut Vm) -> (usize, u32) {
+    let line = command_line(vm);
+    let args = parse_command_line(&line);
+    if std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] __argv (A) line={line:?} args={args:?}");
+    }
+    let mut argv_ptrs = Vec::with_capacity(args.len().saturating_add(1));
+    for arg in args.iter() {
+        let ptr = alloc_string_a(vm, arg);
+        argv_ptrs.push(ptr);
+    }
+    argv_ptrs.push(0);
+    let mut argv_bytes = Vec::with_capacity(argv_ptrs.len() * 4);
+    for ptr in argv_ptrs {
+        argv_bytes.extend_from_slice(&ptr.to_le_bytes());
+    }
+    let argv_ptr = vm.alloc_bytes(&argv_bytes, 4).unwrap_or(0);
+    (args.len(), argv_ptr)
+}
+
+fn build_argv_w(vm: &mut Vm) -> (usize, u32) {
+    let line = command_line(vm);
+    let args = parse_command_line(&line);
+    if std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] __argv (W) line={line:?} args={args:?}");
+    }
+    let mut argv_ptrs = Vec::with_capacity(args.len().saturating_add(1));
+    for arg in args.iter() {
+        let ptr = alloc_string_w(vm, arg);
+        argv_ptrs.push(ptr);
+    }
+    argv_ptrs.push(0);
+    let mut argv_bytes = Vec::with_capacity(argv_ptrs.len() * 4);
+    for ptr in argv_ptrs {
+        argv_bytes.extend_from_slice(&ptr.to_le_bytes());
+    }
+    let argv_ptr = vm.alloc_bytes(&argv_bytes, 4).unwrap_or(0);
+    (args.len(), argv_ptr)
+}
+
+fn program_path(vm: &Vm) -> String {
+    vm.image_path()
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| vm.default_module_path())
+}
+
 // Process functions
-define_stub_fn!(DLL, getpid_impl, 0);
+fn getpid_impl(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    vm.process_id()
+}
 define_stub_fn!(DLL, execl_impl, 0);
 define_stub_fn!(DLL, execle_impl, 0);
 define_stub_fn!(DLL, execlp_impl, 0);
@@ -67,7 +144,7 @@ fn beginthread_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
             vm.eip()
         );
     }
-    vm.queue_thread(start, arg)
+    vm.queue_thread(start, arg, stack_size, false)
 }
 
 fn beginthreadex_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -88,39 +165,134 @@ fn beginthreadex_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
             vm.eip()
         );
     }
-    let handle = vm.queue_thread(start, arg);
+    let suspended = (init_flag & 0x00000004) != 0;
+    let handle = vm.queue_thread(start, arg, stack_size, suspended);
     if thread_id_ptr != 0 {
         let _ = vm.write_u32(thread_id_ptr, handle);
     }
     handle
 }
-define_stub_fn!(DLL, endthread_impl, 0);
-define_stub_fn!(DLL, endthreadex_impl, 0);
-define_stub_fn!(DLL, threadhandle_impl, 0);
-define_stub_fn!(DLL, threadid_impl, 0);
+fn endthread_impl(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    vm.regs.eax = 0;
+    vm.regs.eip = 0;
+    0
+}
+
+fn endthreadex_impl(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (exit_code,) = vm_args!(vm, stack_ptr; u32);
+    vm.regs.eax = exit_code;
+    vm.regs.eip = 0;
+    exit_code
+}
+fn threadhandle_impl(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    vm.thread_id()
+}
+
+fn threadid_impl(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    vm.thread_id()
+}
 
 // Global variables
-define_stub_fn!(DLL, argc, 0);
-define_stub_fn!(DLL, argv, 0);
-define_stub_fn!(DLL, wargv, 0);
-define_stub_fn!(DLL, environ, 0);
-define_stub_fn!(DLL, wenviron, 0);
-define_stub_fn!(DLL, pgmptr, 0);
-define_stub_fn!(DLL, wpgmptr, 0);
+fn argc(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (argc, _) = build_argv_a(vm);
+    argc as u32
+}
+
+fn argv(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (_, argv_ptr) = build_argv_a(vm);
+    argv_ptr
+}
+
+fn wargv(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (_, argv_ptr) = build_argv_w(vm);
+    argv_ptr
+}
+
+fn environ(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    alloc_u32_ptr(vm, 0)
+}
+
+fn wenviron(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    alloc_u32_ptr(vm, 0)
+}
+
+fn pgmptr(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let path = program_path(vm);
+    if std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] _pgmptr: {path}");
+    }
+    alloc_string_a(vm, &path)
+}
+
+fn wpgmptr(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let path = program_path(vm);
+    if std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] _wpgmptr: {path}");
+    }
+    alloc_string_w(vm, &path)
+}
+
 fn acmdln(vm: &mut Vm, _stack_ptr: u32) -> u32 {
-    let line = vm
-        .env_value("PE_VM_COMMAND_LINE")
-        .or_else(|| vm.env_value("PE_VM_CMDLINE"))
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "pe_vm.exe".to_string());
+    let line = command_line(vm);
     if std::env::var("PE_VM_TRACE").is_ok() {
         eprintln!("[pe_vm] _acmdln: {line}");
     }
-    let mut bytes = line.into_bytes();
-    bytes.push(0);
-    vm.alloc_bytes(&bytes, 1).unwrap_or(0)
+    alloc_string_a(vm, &line)
 }
-define_stub_fn!(DLL, wcmdln, 0);
+
+fn wcmdln(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let line = command_line(vm);
+    if std::env::var("PE_VM_TRACE").is_ok() {
+        eprintln!("[pe_vm] _wcmdln: {line}");
+    }
+    alloc_string_w(vm, &line)
+}
+
+fn p_argc(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (argc, _) = build_argv_a(vm);
+    alloc_u32_ptr(vm, argc as u32)
+}
+
+fn p_argv(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (_, argv_ptr) = build_argv_a(vm);
+    alloc_u32_ptr(vm, argv_ptr)
+}
+
+fn p_wargv(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let (_, argv_ptr) = build_argv_w(vm);
+    alloc_u32_ptr(vm, argv_ptr)
+}
+
+fn p_environ(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let env_ptr = environ(vm, 0);
+    alloc_u32_ptr(vm, env_ptr)
+}
+
+fn p_wenviron(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let env_ptr = wenviron(vm, 0);
+    alloc_u32_ptr(vm, env_ptr)
+}
+
+fn p_pgmptr(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let ptr = pgmptr(vm, 0);
+    alloc_u32_ptr(vm, ptr)
+}
+
+fn p_wpgmptr(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let ptr = wpgmptr(vm, 0);
+    alloc_u32_ptr(vm, ptr)
+}
+
+fn p_acmdln(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let ptr = acmdln(vm, 0);
+    alloc_u32_ptr(vm, ptr)
+}
+
+fn p_wcmdln(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let ptr = wcmdln(vm, 0);
+    alloc_u32_ptr(vm, ptr)
+}
+
 define_stub_fn!(DLL, initenv, 0);
 define_stub_fn!(DLL, winitenv, 0);
 fn commode(vm: &mut Vm, _stack_ptr: u32) -> u32 {
@@ -130,46 +302,100 @@ fn commode(vm: &mut Vm, _stack_ptr: u32) -> u32 {
 fn fmode(vm: &mut Vm, _stack_ptr: u32) -> u32 {
     vm.alloc_bytes(&0u32.to_le_bytes(), 4).unwrap_or(0)
 }
+
+fn p_commode(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let ptr = commode(vm, 0);
+    alloc_u32_ptr(vm, ptr)
+}
+
+fn p_fmode(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    let ptr = fmode(vm, 0);
+    alloc_u32_ptr(vm, ptr)
+}
+
+fn p_mb_cur_max(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    alloc_u32_ptr(vm, 1)
+}
 define_stub_fn!(DLL, osplatform, 0);
 define_stub_fn!(DLL, osver, 0);
 define_stub_fn!(DLL, winver, 0);
 define_stub_fn!(DLL, winmajor, 0);
 define_stub_fn!(DLL, winminor, 0);
-define_stub_fn!(DLL, fls_getvalue, 0);
-define_stub_fn!(DLL, fls_setvalue, 0);
 fn set_app_type(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
     0
 }
-define_stub_fn!(DLL, set_flsgetvalue, 0);
-define_stub_fn!(DLL, get_flsindex, 0);
-define_stub_fn!(DLL, get_tlsindex, 0);
+fn set_flsgetvalue(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    0
+}
+
+fn fls_getvalue(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (index,) = vm_args!(vm, stack_ptr; u32);
+    vm.tls_get(index)
+}
+
+fn fls_setvalue(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (index, value) = vm_args!(vm, stack_ptr; u32, u32);
+    if vm.tls_set(index, value) {
+        1
+    } else {
+        0
+    }
+}
+
+fn get_flsindex(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    crt_tls_index(vm)
+}
+
+fn get_tlsindex(vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    crt_tls_index(vm)
+}
+
+fn crt_tls_index(vm: &mut Vm) -> u32 {
+    static TLS_INDEX: OnceLock<Mutex<HashMap<usize, u32>>> = OnceLock::new();
+    let key = vm as *const Vm as usize;
+    let mut guard = TLS_INDEX
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("crt tls index");
+    if let Some(index) = guard.get(&key) {
+        return *index;
+    }
+    let index = vm.tls_alloc();
+    guard.insert(key, index);
+    index
+}
 fn getmainargs(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (argc_ptr, argv_ptr_ptr, env_ptr, _expand, _startup) =
         vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
-    let line = vm
-        .env_value("PE_VM_COMMAND_LINE")
-        .or_else(|| vm.env_value("PE_VM_CMDLINE"))
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "pe_vm.exe".to_string());
-    let args = parse_command_line(&line);
+    let (argc, argv_ptr) = build_argv_a(vm);
     if std::env::var("PE_VM_TRACE").is_ok() {
-        eprintln!("[pe_vm] __getmainargs argc={} argv={:?}", args.len(), args);
+        let ret_addr = vm.read_u32(stack_ptr).unwrap_or(0);
+        eprintln!("[pe_vm] __getmainargs argc={argc} argv=0x{argv_ptr:08X}");
+        eprintln!("[pe_vm] __getmainargs return_eip=0x{ret_addr:08X}");
     }
-    let mut argv_ptrs = Vec::with_capacity(args.len().saturating_add(1));
-    for arg in args.iter() {
-        let mut bytes = arg.as_bytes().to_vec();
-        bytes.push(0);
-        let ptr = vm.alloc_bytes(&bytes, 1).unwrap_or(0);
-        argv_ptrs.push(ptr);
-    }
-    argv_ptrs.push(0);
-    let mut argv_bytes = Vec::with_capacity(argv_ptrs.len() * 4);
-    for ptr in argv_ptrs {
-        argv_bytes.extend_from_slice(&ptr.to_le_bytes());
-    }
-    let argv_ptr = vm.alloc_bytes(&argv_bytes, 4).unwrap_or(0);
     if argc_ptr != 0 {
-        let _ = vm.write_u32(argc_ptr, args.len() as u32);
+        let _ = vm.write_u32(argc_ptr, argc as u32);
+    }
+    if argv_ptr_ptr != 0 {
+        let _ = vm.write_u32(argv_ptr_ptr, argv_ptr);
+    }
+    if env_ptr != 0 {
+        let _ = vm.write_u32(env_ptr, 0);
+    }
+    0
+}
+
+fn wgetmainargs(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (argc_ptr, argv_ptr_ptr, env_ptr, _expand, _startup) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    let (argc, argv_ptr) = build_argv_w(vm);
+    if std::env::var("PE_VM_TRACE").is_ok() {
+        let ret_addr = vm.read_u32(stack_ptr).unwrap_or(0);
+        eprintln!("[pe_vm] __wgetmainargs argc={argc} argv=0x{argv_ptr:08X}");
+        eprintln!("[pe_vm] __wgetmainargs return_eip=0x{ret_addr:08X}");
+    }
+    if argc_ptr != 0 {
+        let _ = vm.write_u32(argc_ptr, argc as u32);
     }
     if argv_ptr_ptr != 0 {
         let _ = vm.write_u32(argv_ptr_ptr, argv_ptr);
@@ -205,7 +431,6 @@ fn parse_command_line(line: &str) -> Vec<String> {
     }
     args
 }
-define_stub_fn!(DLL, wgetmainargs, 0);
 define_stub_fn!(DLL, configure_narrow_argv, 0);
 define_stub_fn!(DLL, configure_wide_argv, 0);
 define_stub_fn!(DLL, crt_rtc_init, 0);
@@ -287,20 +512,20 @@ pub fn register(vm: &mut Vm) {
     vm.register_import(DLL, "__winitenv", winitenv);
     vm.register_import(DLL, "_commode", commode);
     vm.register_import(DLL, "_fmode", fmode);
-    vm.register_import(DLL, "__p___argc", argc);
-    vm.register_import(DLL, "__p___argv", argv);
-    vm.register_import(DLL, "__p___wargv", wargv);
-    vm.register_import(DLL, "__p__environ", environ);
-    vm.register_import(DLL, "__p__wenviron", wenviron);
-    vm.register_import(DLL, "__p__pgmptr", pgmptr);
-    vm.register_import(DLL, "__p__wpgmptr", wpgmptr);
-    vm.register_import(DLL, "__p__acmdln", acmdln);
-    vm.register_import(DLL, "__p__wcmdln", wcmdln);
+    vm.register_import(DLL, "__p___argc", p_argc);
+    vm.register_import(DLL, "__p___argv", p_argv);
+    vm.register_import(DLL, "__p___wargv", p_wargv);
+    vm.register_import(DLL, "__p__environ", p_environ);
+    vm.register_import(DLL, "__p__wenviron", p_wenviron);
+    vm.register_import(DLL, "__p__pgmptr", p_pgmptr);
+    vm.register_import(DLL, "__p__wpgmptr", p_wpgmptr);
+    vm.register_import(DLL, "__p__acmdln", p_acmdln);
+    vm.register_import(DLL, "__p__wcmdln", p_wcmdln);
     vm.register_import(DLL, "__p___initenv", initenv);
     vm.register_import(DLL, "__p___winitenv", winitenv);
-    vm.register_import(DLL, "__p__commode", commode);
-    vm.register_import(DLL, "__p__fmode", fmode);
-    vm.register_import(DLL, "__p___mb_cur_max", argc);
+    vm.register_import(DLL, "__p__commode", p_commode);
+    vm.register_import(DLL, "__p__fmode", p_fmode);
+    vm.register_import(DLL, "__p___mb_cur_max", p_mb_cur_max);
     vm.register_import(DLL, "___fls_getvalue@4", fls_getvalue);
     vm.register_import(DLL, "___fls_setvalue@8", fls_setvalue);
     vm.register_import(DLL, "__set_app_type", set_app_type);

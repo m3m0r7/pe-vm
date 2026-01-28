@@ -56,6 +56,18 @@ pub(super) fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         "KERNEL32.dll",
+        "GetWindowsDirectoryW",
+        crate::vm::stdcall_args(2),
+        get_windows_directory_w,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
+        "GetSystemDirectoryW",
+        crate::vm::stdcall_args(2),
+        get_system_directory_w,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
         "GetFullPathNameA",
         crate::vm::stdcall_args(4),
         get_full_path_name_a,
@@ -65,6 +77,12 @@ pub(super) fn register(vm: &mut Vm) {
         "GetFullPathNameW",
         crate::vm::stdcall_args(4),
         get_full_path_name_w,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
+        "GetLongPathNameW",
+        crate::vm::stdcall_args(3),
+        get_long_path_name_w,
     );
     vm.register_import_stdcall(
         "KERNEL32.dll",
@@ -98,9 +116,27 @@ pub(super) fn register(vm: &mut Vm) {
     );
     vm.register_import_stdcall(
         "KERNEL32.dll",
+        "GetDiskFreeSpaceW",
+        crate::vm::stdcall_args(5),
+        get_disk_free_space_w,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
         "GetDiskFreeSpaceExW",
         crate::vm::stdcall_args(4),
         get_disk_free_space_ex_w,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
+        "GetVolumeInformationW",
+        crate::vm::stdcall_args(8),
+        get_volume_information_w,
+    );
+    vm.register_import_stdcall(
+        "KERNEL32.dll",
+        "GetProfileStringW",
+        crate::vm::stdcall_args(5),
+        get_profile_string_w,
     );
     vm.register_import_stdcall(
         "KERNEL32.dll",
@@ -262,6 +298,33 @@ fn get_windows_directory_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     (bytes.len().saturating_sub(1)) as u32
 }
 
+fn get_windows_directory_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buffer, size) = vm_args!(vm, stack_ptr; u32, u32);
+    let size = size as usize;
+    let path = vm.default_windows_dir();
+    if buffer == 0 || size == 0 {
+        return (path.encode_utf16().count() + 1) as u32;
+    }
+    write_utf16(vm, buffer, size, &path)
+}
+
+fn get_system_directory_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buffer, size) = vm_args!(vm, stack_ptr; u32, u32);
+    let size = size as usize;
+    let mut path = vm
+        .env_value("SystemRoot")
+        .unwrap_or("C:\\Windows")
+        .to_string();
+    if !path.ends_with(['\\', '/']) {
+        path.push('\\');
+    }
+    path.push_str("System32");
+    if buffer == 0 || size == 0 {
+        return (path.encode_utf16().count() + 1) as u32;
+    }
+    write_utf16(vm, buffer, size, &path)
+}
+
 fn get_full_path_name_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (path_ptr, buffer_len, buffer_ptr, file_part_ptr) =
         vm_args!(vm, stack_ptr; u32, u32, u32, u32);
@@ -316,6 +379,19 @@ fn get_full_path_name_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
         let _ = vm.write_u32(file_part_ptr, buffer_ptr + (part_offset as u32 * 2));
     }
     written
+}
+
+fn get_long_path_name_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (path_ptr, buffer_ptr, buffer_len) = vm_args!(vm, stack_ptr; u32, u32, u32);
+    if path_ptr == 0 {
+        return 0;
+    }
+    let input = read_wide_or_utf16le_str!(vm, path_ptr);
+    let required = input.encode_utf16().count() + 1;
+    if buffer_ptr == 0 || buffer_len == 0 {
+        return required as u32;
+    }
+    write_utf16(vm, buffer_ptr, buffer_len as usize, &input)
 }
 
 fn get_current_directory_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -393,6 +469,24 @@ fn get_disk_free_space_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
     1
 }
 
+fn get_disk_free_space_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_root_ptr, sectors_ptr, bytes_ptr, free_ptr, total_ptr) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    if sectors_ptr != 0 {
+        let _ = vm.write_u32(sectors_ptr, 1);
+    }
+    if bytes_ptr != 0 {
+        let _ = vm.write_u32(bytes_ptr, 4096);
+    }
+    if free_ptr != 0 {
+        let _ = vm.write_u32(free_ptr, 1_000_000);
+    }
+    if total_ptr != 0 {
+        let _ = vm.write_u32(total_ptr, 2_000_000);
+    }
+    1
+}
+
 fn get_disk_free_space_ex_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
     let (_root_ptr, free_ptr, total_ptr, total_free_ptr) =
         vm_args!(vm, stack_ptr; u32, u32, u32, u32);
@@ -408,6 +502,52 @@ fn get_disk_free_space_ex_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
         let _ = vm.write_u64(total_free_ptr, free);
     }
     1
+}
+
+fn get_volume_information_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (
+        _root_ptr,
+        volume_name_ptr,
+        volume_name_len,
+        serial_ptr,
+        max_component_ptr,
+        flags_ptr,
+        fs_name_ptr,
+        fs_name_len,
+    ) = vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32, u32, u32, u32);
+    let volume = "PEVM";
+    let fs_name = "NTFS";
+    if volume_name_ptr != 0 && volume_name_len != 0 {
+        let _ = write_utf16(vm, volume_name_ptr, volume_name_len as usize, volume);
+    }
+    if fs_name_ptr != 0 && fs_name_len != 0 {
+        let _ = write_utf16(vm, fs_name_ptr, fs_name_len as usize, fs_name);
+    }
+    if serial_ptr != 0 {
+        let _ = vm.write_u32(serial_ptr, 0x1234_5678);
+    }
+    if max_component_ptr != 0 {
+        let _ = vm.write_u32(max_component_ptr, 255);
+    }
+    if flags_ptr != 0 {
+        let _ = vm.write_u32(flags_ptr, 0);
+    }
+    1
+}
+
+fn get_profile_string_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (_app_ptr, _key_ptr, default_ptr, out_ptr, out_len) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32);
+    let out_len = out_len as usize;
+    if out_ptr == 0 || out_len == 0 {
+        return 0;
+    }
+    let default = if default_ptr == 0 {
+        String::new()
+    } else {
+        read_wstr_arg!(vm, default_ptr)
+    };
+    write_utf16(vm, out_ptr, out_len, &default)
 }
 
 fn search_path_a(vm: &mut Vm, stack_ptr: u32) -> u32 {

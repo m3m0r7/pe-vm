@@ -133,7 +133,14 @@ fn get_module_handle_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
         return vm.main_module_handle();
     }
     let name = read_wide_or_utf16le_str!(vm, name);
-    vm.module_handle_by_name(&name).unwrap_or(0)
+    let handle = vm.ensure_module_handle(&name).unwrap_or(0);
+    if std::env::var("PE_VM_TRACE_MODULES").is_ok() {
+        eprintln!(
+            "[pe_vm] GetModuleHandleA tid=0x{tid:08X} name={name} -> 0x{handle:08X}",
+            tid = vm.thread_id()
+        );
+    }
+    handle
 }
 
 fn get_module_handle_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -142,7 +149,14 @@ fn get_module_handle_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
         return vm.main_module_handle();
     }
     let name = read_wide_or_utf16le_str!(vm, name);
-    vm.module_handle_by_name(&name).unwrap_or(0)
+    let handle = vm.ensure_module_handle(&name).unwrap_or(0);
+    if std::env::var("PE_VM_TRACE_MODULES").is_ok() {
+        eprintln!(
+            "[pe_vm] GetModuleHandleW tid=0x{tid:08X} name={name} -> 0x{handle:08X}",
+            tid = vm.thread_id()
+        );
+    }
+    handle
 }
 
 fn get_module_handle_ex_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -151,7 +165,14 @@ fn get_module_handle_ex_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
         vm.main_module_handle()
     } else {
         let name = read_wide_or_utf16le_str!(vm, name);
-        vm.module_handle_by_name(&name).unwrap_or(0)
+        let handle = vm.ensure_module_handle(&name).unwrap_or(0);
+        if std::env::var("PE_VM_TRACE_MODULES").is_ok() {
+            eprintln!(
+                "[pe_vm] GetModuleHandleExW tid=0x{tid:08X} name={name} -> 0x{handle:08X}",
+                tid = vm.thread_id()
+            );
+        }
+        handle
     };
     if out != 0 {
         let _ = vm.write_u32(out, handle);
@@ -299,6 +320,15 @@ fn get_proc_address(vm: &mut Vm, stack_ptr: u32) -> u32 {
                 }
             } else if let Some(rva) = module.pe.export_rva(&name) {
                 return module.base.wrapping_add(rva);
+            }
+            return 0;
+        }
+        if let Some(virtual_name) = vm.virtual_module_name(module).map(|name| name.to_string()) {
+            if !name.starts_with('#') {
+                if let Some(addr) = vm.resolve_dynamic_import_module(&virtual_name, &name) {
+                    return addr;
+                }
+                return vm.resolve_dynamic_import(&name).unwrap_or(0);
             }
             return 0;
         }

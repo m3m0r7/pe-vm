@@ -5,6 +5,7 @@ pub const DLL_NAME: &str = "imagehlp.dll";
 use crate::vm::Vm;
 
 fn make_sure_directory_path_exists(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    crate::vm::windows::check_stub(vm, DLL_NAME, "MakeSureDirectoryPathExists");
     let (path_ptr,) = vm_args!(vm, stack_ptr; u32);
     if path_ptr == 0 {
         return 0;

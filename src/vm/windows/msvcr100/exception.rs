@@ -1,7 +1,7 @@
 //! Exception handling stubs for MSVCR100.dll.
 #![allow(dead_code)]
 
-use crate::vm::Vm;
+use crate::vm::{Vm, REG_EBP, REG_EBX, REG_EDI, REG_ESI, REG_ESP};
 
 const DLL: &str = "MSVCR100.dll";
 
@@ -20,7 +20,18 @@ define_stub_fn!(DLL, cxx_call_unwind_std_del_dtor, 0);
 define_stub_fn!(DLL, cxx_call_unwind_vec_dtor, 0);
 define_stub_fn!(DLL, cxx_detect_rethrow, 0);
 define_stub_fn!(DLL, cxx_exception_filter, 0);
-define_stub_fn!(DLL, cxx_longjmp_unwind, 0);
+fn cxx_longjmp_unwind(vm: &mut Vm, sp: u32) -> u32 {
+    let (buf_ptr, value) = vm_args!(vm, sp; u32, i32);
+    if std::env::var("PE_VM_TRACE_SEH").is_ok() {
+        eprintln!(
+            "[pe_vm] cxx_longjmp_unwind buf=0x{buf_ptr:08X} value={value}"
+        );
+    }
+    if buf_ptr != 0 {
+        let _ = vm.read_u32(buf_ptr);
+    }
+    0
+}
 define_stub_fn!(DLL, cxx_query_exception_size, 0);
 define_stub_fn!(DLL, cxx_register_exception_object, 0);
 define_stub_fn!(DLL, cxx_unregister_exception_object, 0);
@@ -42,9 +53,57 @@ define_stub_fn!(DLL, nlg_dispatch2, 0);
 define_stub_fn!(DLL, nlg_return, 0);
 define_stub_fn!(DLL, nlg_return2, 0);
 define_stub_fn!(DLL, abnormal_termination, 0);
-define_stub_fn!(DLL, longjmp, 0);
-define_stub_fn!(DLL, setjmp, 0);
-define_stub_fn!(DLL, setjmp3, 0);
+fn setjmp(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr,) = vm_args!(vm, stack_ptr; u32);
+    if buf_ptr == 0 {
+        return 0;
+    }
+    let ret_addr = vm.read_u32(stack_ptr).unwrap_or(0);
+    let saved_esp = stack_ptr.wrapping_add(4);
+    let _ = vm.write_u32(buf_ptr, vm.reg32(REG_EBX));
+    let _ = vm.write_u32(buf_ptr + 4, vm.reg32(REG_ESI));
+    let _ = vm.write_u32(buf_ptr + 8, vm.reg32(REG_EDI));
+    let _ = vm.write_u32(buf_ptr + 12, vm.reg32(REG_EBP));
+    let _ = vm.write_u32(buf_ptr + 16, saved_esp);
+    let _ = vm.write_u32(buf_ptr + 20, ret_addr);
+    0
+}
+
+fn setjmp3(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr,) = vm_args!(vm, stack_ptr; u32);
+    if buf_ptr == 0 {
+        return 0;
+    }
+    setjmp(vm, stack_ptr)
+}
+
+fn longjmp(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (buf_ptr, value) = vm_args!(vm, stack_ptr; u32, i32);
+    if buf_ptr == 0 {
+        return 0;
+    }
+    let ebx = vm.read_u32(buf_ptr).unwrap_or(0);
+    let esi = vm.read_u32(buf_ptr + 4).unwrap_or(0);
+    let edi = vm.read_u32(buf_ptr + 8).unwrap_or(0);
+    let ebp = vm.read_u32(buf_ptr + 12).unwrap_or(0);
+    let saved_esp = vm.read_u32(buf_ptr + 16).unwrap_or(stack_ptr.wrapping_add(4));
+    let saved_eip = vm.read_u32(buf_ptr + 20).unwrap_or(0);
+
+    vm.set_reg32(REG_EBX, ebx);
+    vm.set_reg32(REG_ESI, esi);
+    vm.set_reg32(REG_EDI, edi);
+    vm.set_reg32(REG_EBP, ebp);
+    let new_esp = saved_esp.wrapping_sub(4);
+    let _ = vm.write_u32(new_esp, saved_eip);
+    vm.set_reg32(REG_ESP, new_esp);
+    vm.host_skip_restore = true;
+
+    if value == 0 {
+        1
+    } else {
+        value as u32
+    }
+}
 define_stub_fn!(DLL, rt_cast_to_void, 0);
 define_stub_fn!(DLL, rt_dynamic_cast, 0);
 define_stub_fn!(DLL, rt_typeid, 0);

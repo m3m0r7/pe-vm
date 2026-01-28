@@ -195,6 +195,18 @@ pub(super) fn register(vm: &mut Vm) {
         crate::vm::stdcall_args(12),
         reg_query_info_key_w,
     );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "RegEnumValueW",
+        crate::vm::stdcall_args(8),
+        reg_enum_value_w,
+    );
+    vm.register_import_stdcall(
+        DLL_NAME,
+        "RegFlushKey",
+        crate::vm::stdcall_args(1),
+        reg_flush_key,
+    );
 }
 
 fn reg_open_key_ex_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
@@ -813,6 +825,79 @@ fn reg_query_info_key_a(vm: &mut Vm, stack_ptr: u32) -> u32 {
 
 fn reg_query_info_key_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
     reg_query_info_key(vm, stack_ptr, "RegQueryInfoKeyW", true)
+}
+
+fn reg_enum_value_w(vm: &mut Vm, stack_ptr: u32) -> u32 {
+    let (hkey, index, name_ptr, name_len_ptr, _reserved, type_ptr, data_ptr, data_len_ptr) =
+        vm_args!(vm, stack_ptr; u32, u32, u32, u32, u32, u32, u32, u32);
+    let prefix = match registry_prefix(vm, hkey) {
+        Ok(value) => value,
+        Err(_) => return ERROR_FILE_NOT_FOUND,
+    };
+    let key = redirect_wow6432_key(vm, &prefix).unwrap_or(prefix);
+    let registry = match get_registry(vm) {
+        Some(value) => value,
+        None => return ERROR_FILE_NOT_FOUND,
+    };
+    let values = match registry.values(&key) {
+        Ok(values) => values,
+        Err(_) => return ERROR_FILE_NOT_FOUND,
+    };
+    let Some((name, value)) = values.get(index as usize) else {
+        return ERROR_NO_MORE_ITEMS;
+    };
+    let (value_type, bytes) = match value {
+        RegistryValue::String(text) => (REG_SZ, encode_wide_string(text)),
+        RegistryValue::Dword(value) => (REG_DWORD, value.to_le_bytes().to_vec()),
+        RegistryValue::MultiString(values) => (REG_MULTI_SZ, encode_wide_multi_string(values)),
+        RegistryValue::Binary(bytes) => (REG_BINARY, bytes.clone()),
+    };
+    if type_ptr != 0 {
+        let _ = vm.write_u32(type_ptr, value_type);
+    }
+
+    let name_units: Vec<u16> = name.encode_utf16().collect();
+    let required_name = name_units.len();
+    let buffer_len = if name_len_ptr == 0 {
+        required_name
+    } else {
+        vm.read_u32(name_len_ptr).unwrap_or(required_name as u32) as usize
+    };
+    if name_len_ptr != 0 {
+        let _ = vm.write_u32(name_len_ptr, required_name as u32);
+    }
+    if name_ptr != 0 {
+        if buffer_len < required_name {
+            return ERROR_MORE_DATA;
+        }
+        for (idx, unit) in name_units.iter().enumerate() {
+            let _ = vm.write_u16(name_ptr + (idx as u32) * 2, *unit);
+        }
+        let _ = vm.write_u16(name_ptr + (required_name as u32) * 2, 0);
+    }
+
+    let requested_size = if data_len_ptr == 0 {
+        None
+    } else {
+        Some(vm.read_u32(data_len_ptr).unwrap_or(0) as usize)
+    };
+    if data_len_ptr != 0 {
+        let _ = vm.write_u32(data_len_ptr, bytes.len() as u32);
+    }
+    if data_ptr == 0 {
+        return ERROR_SUCCESS;
+    }
+    let buffer_size = requested_size.unwrap_or(bytes.len());
+    if buffer_size < bytes.len() {
+        let _ = vm.write_bytes(data_ptr, &bytes[..buffer_size]);
+        return ERROR_MORE_DATA;
+    }
+    let _ = vm.write_bytes(data_ptr, &bytes);
+    ERROR_SUCCESS
+}
+
+fn reg_flush_key(_vm: &mut Vm, _stack_ptr: u32) -> u32 {
+    ERROR_SUCCESS
 }
 
 fn reg_enum_key_ex(vm: &mut Vm, stack_ptr: u32, api: &str, wide: bool) -> u32 {
